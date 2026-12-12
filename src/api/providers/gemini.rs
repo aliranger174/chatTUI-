@@ -19,7 +19,7 @@
 
 use super::{bounded_body, check_request_size, publish_usage, ChatBackend, HttpTimeouts};
 use crate::api::error::{classify_failure, error_detail};
-use crate::api::sse::{SseReader, MAX_CONSECUTIVE_SSE_PARSE_FAILURES};
+use crate::api::sse::SseReader;
 use crate::api::types::{
     CompletionRequest, Failure, ReasoningEffort, Role, StreamEvent, TokenUsage, ToolCall,
     MAX_RESPONSE_TEXT_BYTES, MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN,
@@ -160,7 +160,6 @@ impl GeminiBackend {
         let mut finish_reason = String::new();
         let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
         let mut previous_frame_calls: Vec<ToolCall> = Vec::new();
-        let mut bad_lines = 0usize;
         let mut usage = None;
 
         let mut stream_ended = false;
@@ -215,23 +214,11 @@ impl GeminiBackend {
                     stream_ended = true;
                     break;
                 }
-                let value: Value = match serde_json::from_str(&data) {
-                    Ok(value) => {
-                        bad_lines = 0;
-                        value
-                    }
-                    Err(_) => {
-                        // Gateways occasionally emit junk or keep-alive
-                        // lines; a single one must not kill the stream. Only
-                        // a run of consecutive garbage is treated as broken.
-                        bad_lines += 1;
-                        if bad_lines >= MAX_CONSECUTIVE_SSE_PARSE_FAILURES {
-                            return Err(Failure::Fatal(format!(
-                                "the stream sent {bad_lines} unparseable lines in a row (last: {data})"
-                            )));
-                        }
-                        continue;
-                    }
+                // Gateways sometimes send junk or keep-alive lines: skip
+                // them. They are not progress, so a stream of nothing but
+                // junk still ends at the idle timeout.
+                let Ok(value) = serde_json::from_str::<Value>(&data) else {
+                    continue;
                 };
                 if let Some(reason) = value["promptFeedback"]["blockReason"].as_str() {
                     return Err(Failure::Fatal(format!(
@@ -432,8 +419,11 @@ fn request_body(request: &CompletionRequest) -> Result<Value, Failure> {
     }
     let mut body = json!({
         "contents": contents,
-        "generationConfig": { "temperature": request.temperature, "maxOutputTokens": request.max_output_tokens },
+        "generationConfig": { "maxOutputTokens": request.max_output_tokens },
     });
+    if let Some(temperature) = request.temperature {
+        body["generationConfig"]["temperature"] = json!(temperature);
+    }
     add_reasoning_config(&mut body, &request.model, request.reasoning_effort)?;
     if let Some(text) = system {
         body["systemInstruction"] = json!({ "parts": [{ "text": text }] });
@@ -463,7 +453,7 @@ fn add_reasoning_config(
     }
 
     let lower_model = GeminiBackend::path_model(model).to_ascii_lowercase();
-    let config = if lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4") {
+    let config = if lower_model.starts_with("gemini-3") {
         let level = match effort {
             ReasoningEffort::Off => "minimal",
             ReasoningEffort::Low => "low",
@@ -682,7 +672,7 @@ mod tests {
                 Message::tool_result("read_file:0", "output"),
             ],
             "gemini-2.5-flash".into(),
-            0.7,
+            None,
         );
         let body = request_body(&request).unwrap();
         assert_eq!(

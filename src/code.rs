@@ -1,47 +1,49 @@
-//! Fenced code block extraction, shared by the copy-code overlay. (The
-//! transcript renderer parses fences line by line so it can keep up with
-//! streaming, but the copy flow needs whole blocks.)
+//! Fenced code block extraction for the copy-code overlay, using the same
+//! `pulldown-cmark` parser as the transcript so both agree on what a code
+//! block is (``` and ~~~ fences, longer fences around nested ones).
 
-/// One fenced ``` code block found in a message.
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
+/// One code block found in a message.
 pub struct CodeBlock {
-    /// Language info string from the opening fence ("" when absent).
+    /// Language from the opening fence ("" when absent or indented).
     pub lang: String,
-    /// The raw code between the fences.
+    /// The code inside the block, without the final newline.
     pub code: String,
 }
 
-/// Extract fenced ``` code blocks in order of appearance. An unclosed fence
-/// still yields whatever it contains so far, so streamed code can be copied
-/// while it is still being generated.
+/// Extract code blocks in order of appearance. An unclosed fence runs to the
+/// end of the text, so streamed code can be copied while it is still being
+/// generated.
 pub fn extract(src: &str) -> Vec<CodeBlock> {
     let mut blocks = Vec::new();
-    let mut current: Option<(String, String)> = None;
-
-    for raw in src.lines() {
-        if let Some(info) = raw.trim_start().strip_prefix("```") {
-            match current.take() {
-                Some((lang, code)) => blocks.push(CodeBlock { lang, code }),
-                None => {
-                    let lang = info
-                        .trim()
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    current = Some((lang, String::new()));
+    let mut current: Option<CodeBlock> = None;
+    for event in Parser::new(src) {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_string()
+                    }
+                    CodeBlockKind::Indented => String::new(),
+                };
+                current = Some(CodeBlock { lang, code: String::new() });
+            }
+            Event::Text(text) => {
+                if let Some(block) = &mut current {
+                    block.code.push_str(&text);
                 }
             }
-            continue;
-        }
-        if let Some((_, code)) = &mut current {
-            if !code.is_empty() {
-                code.push('\n');
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(mut block) = current.take() {
+                    if block.code.ends_with('\n') {
+                        block.code.pop();
+                    }
+                    blocks.push(block);
+                }
             }
-            code.push_str(raw);
+            _ => {}
         }
-    }
-    if let Some((lang, code)) = current {
-        blocks.push(CodeBlock { lang, code });
     }
     blocks
 }
@@ -73,5 +75,15 @@ mod tests {
     fn indentation_is_preserved() {
         let blocks = extract("```\n  indented\n    more\n```");
         assert_eq!(blocks[0].code, "  indented\n    more");
+    }
+
+    #[test]
+    fn tilde_fences_and_nested_fences_are_one_block_each() {
+        let blocks = extract("~~~sh\nls\n~~~\n\n````md\n```js\nx\n```\n````");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].lang, "sh");
+        assert_eq!(blocks[0].code, "ls");
+        assert_eq!(blocks[1].lang, "md");
+        assert_eq!(blocks[1].code, "```js\nx\n```");
     }
 }

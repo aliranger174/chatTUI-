@@ -1,108 +1,11 @@
-//! Reasoning ("thinking") support.
-//!
-//! Some models stream their private chain of thought
-//! wrapped in `<think> … </think>` ahead of the real answer. This module splits
-//! that out of the message body and renders it as its own animated cell: a
-//! shimmering `✻ Thinking…` header while the tokens arrive, collapsing into a
-//! quiet `✻ Thought for 12s` card once the answer starts.
+//! Reasoning ("thinking") display: a shimmering `✻ Thinking…` header while
+//! the model's reasoning streams in, collapsing into a quiet
+//! `✻ Thought for 12 seconds` / `✻ Thought for 1 hour 15 minutes` card once
+//! the answer starts. The reasoning itself
+//! arrives separately from the answer (see `StreamEvent::Reasoning`).
 
 use crate::ui::theme;
 use ratatui::prelude::*;
-
-pub const OPEN_TAG: &str = "<think>";
-pub const CLOSE_TAG: &str = "</think>";
-
-/// One chunk of an assistant message: either private reasoning or the answer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Segment {
-    pub thinking: bool,
-    /// True for a `<think>` block that has not been closed yet (still streaming).
-    pub open: bool,
-    pub text: String,
-}
-
-/// Split an assistant message into reasoning / answer segments.
-///
-/// Unclosed `<think>` blocks (mid-stream) are returned with `open: true`, and a
-/// trailing partial tag such as `<thi` is dropped so it never flickers on screen.
-pub fn split(src: &str) -> Vec<Segment> {
-    let mut out: Vec<Segment> = Vec::new();
-    let mut rest = src;
-
-    while let Some(start) = rest.find(OPEN_TAG) {
-        push(&mut out, false, false, &rest[..start]);
-        let after = &rest[start + OPEN_TAG.len()..];
-        match after.find(CLOSE_TAG) {
-            Some(end) => {
-                push(&mut out, true, false, &after[..end]);
-                rest = &after[end + CLOSE_TAG.len()..];
-            }
-            None => {
-                push(&mut out, true, true, after);
-                return out;
-            }
-        }
-    }
-    push(&mut out, false, false, strip_partial_tag(rest));
-    out
-}
-
-fn push(out: &mut Vec<Segment>, thinking: bool, open: bool, text: &str) {
-    if text.trim().is_empty() && !open {
-        return;
-    }
-    out.push(Segment {
-        thinking,
-        open,
-        text: text.to_string(),
-    });
-}
-
-/// Drop a half-received `<think` / `</think` tag at the very end of a stream.
-fn strip_partial_tag(text: &str) -> &str {
-    let Some(idx) = text.rfind('<') else {
-        return text;
-    };
-    let tail = &text[idx..];
-    let partial_open = tail.len() < OPEN_TAG.len() && OPEN_TAG.starts_with(tail);
-    let partial_close = tail.len() < CLOSE_TAG.len() && CLOSE_TAG.starts_with(tail);
-    if partial_open || partial_close {
-        &text[..idx]
-    } else {
-        text
-    }
-}
-
-/// The message with every `<think>` block removed. This is what we replay to the API.
-pub fn strip(src: &str) -> String {
-    let answer: String = split(src)
-        .into_iter()
-        .filter(|segment| !segment.thinking)
-        .map(|segment| segment.text)
-        .collect();
-    answer.trim().to_string()
-}
-
-/// True while the message ends inside an unclosed `<think>` block.
-pub fn is_thinking(src: &str) -> bool {
-    split(src).last().is_some_and(|seg| seg.open)
-}
-
-/// The most recent non-empty line of live reasoning, for the status row.
-pub fn latest_thought(src: &str) -> Option<String> {
-    let last = split(src).into_iter().rev().find(|seg| seg.open)?;
-    last.text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| line.to_string())
-}
-
-/// Word count of a reasoning block, used in the collapsed summary.
-fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
-}
 
 /// Sweep a bright highlight along `text`, one character per tick.
 pub fn shimmer(text: &str, tick: u64, base: Style) -> Vec<Span<'static>> {
@@ -134,12 +37,14 @@ pub fn glyph(tick_ms: u64) -> &'static str {
 ///
 /// * `open`      – still streaming, so animate and always show the tail.
 /// * `expanded`  – the user asked to keep finished reasoning visible (`ctrl+r`).
+/// * `secs`      – how long the finished reasoning took, when it was measured.
 /// * `tick_ms`   – animation clock (elapsed stream time).
 pub fn render_segment(
     text: &str,
     width: usize,
     open: bool,
     expanded: bool,
+    secs: Option<u64>,
     tick_ms: u64,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -161,7 +66,7 @@ pub fn render_segment(
         lines.push(Line::from(vec![
             Span::styled("✻ ", Style::new().fg(theme::ACCENT)),
             Span::styled(
-                format!("Thought {}", summary(text)),
+                format!("Thought{}", summary(secs)),
                 Style::new().fg(theme::DIM).italic(),
             ),
             Span::styled(format!("  {arrow} ctrl+r"), theme::dim()),
@@ -195,13 +100,27 @@ pub fn render_segment(
     lines
 }
 
-fn summary(text: &str) -> String {
-    let words = word_count(text);
-    if words == 0 {
-        "for a moment".to_string()
-    } else {
-        format!("for {words} words")
-    }
+/// ` for 12 seconds`, ` for 2 minutes 5 seconds` or ` for 1 hour 15
+/// minutes`: the non-zero hours, minutes and seconds, at least one second.
+/// Empty when the time was not measured (chats saved before reasoning was
+/// timed).
+fn summary(secs: Option<u64>) -> String {
+    let Some(secs) = secs else {
+        return String::new();
+    };
+    let secs = secs.max(1);
+    let parts: Vec<String> = [(secs / 3600, "hour"), (secs / 60 % 60, "minute"), (secs % 60, "second")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| {
+            if count == 1 {
+                format!("1 {name}")
+            } else {
+                format!("{count} {name}s")
+            }
+        })
+        .collect();
+    format!(" for {}", parts.join(" "))
 }
 
 #[cfg(test)]
@@ -209,53 +128,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_closed_think_block() {
-        let segments = split("<think>reasoning here</think>Hello!");
-        assert_eq!(segments.len(), 2);
-        assert!(segments[0].thinking && !segments[0].open);
-        assert_eq!(segments[0].text, "reasoning here");
-        assert_eq!(segments[1].text, "Hello!");
-        assert!(!segments[1].thinking);
-    }
-
-    #[test]
-    fn marks_unclosed_block_as_open() {
-        let segments = split("<think>still going");
-        assert_eq!(segments.len(), 1);
-        assert!(segments[0].open);
-        assert!(is_thinking("<think>still going"));
-        assert!(!is_thinking("<think>done</think>answer"));
-    }
-
-    #[test]
-    fn hides_partial_tag_while_streaming() {
-        let segments = split("answer <thi");
-        assert_eq!(segments[0].text, "answer ");
-    }
-
-    #[test]
-    fn latest_thought_is_last_non_empty_line() {
-        let text = "<think>first line\n\nsecond line\n";
-        assert_eq!(latest_thought(text).as_deref(), Some("second line"));
-    }
-
-    #[test]
     fn collapsed_segment_is_one_line() {
-        let lines = render_segment("some long reasoning", 60, false, false, 0);
+        let lines = render_segment("some long reasoning", 60, false, false, Some(3), 0);
         assert_eq!(lines.len(), 1);
-        assert!(render_segment("some long reasoning", 60, false, true, 0).len() > 1);
+        assert!(render_segment("some long reasoning", 60, false, true, Some(3), 0).len() > 1);
     }
 
     #[test]
-    fn strip_removes_reasoning() {
-        assert_eq!(strip("<think>hidden</think>Hi there"), "Hi there");
-        assert_eq!(strip("plain"), "plain");
-    }
-
-    #[test]
-    fn plain_text_has_single_segment() {
-        let segments = split("no reasoning at all");
-        assert_eq!(segments.len(), 1);
-        assert!(!segments[0].thinking);
+    fn the_summary_shows_how_long_the_model_thought() {
+        assert_eq!(summary(Some(12)), " for 12 seconds");
+        assert_eq!(summary(Some(1)), " for 1 second");
+        assert_eq!(summary(Some(0)), " for 1 second");
+        assert_eq!(summary(Some(60)), " for 1 minute");
+        assert_eq!(summary(Some(61)), " for 1 minute 1 second");
+        assert_eq!(summary(Some(125)), " for 2 minutes 5 seconds");
+        assert_eq!(summary(Some(600)), " for 10 minutes");
+        assert_eq!(summary(Some(3600)), " for 1 hour");
+        assert_eq!(summary(Some(4500)), " for 1 hour 15 minutes");
+        assert_eq!(summary(Some(7322)), " for 2 hours 2 minutes 2 seconds");
+        assert_eq!(summary(None), "");
     }
 }

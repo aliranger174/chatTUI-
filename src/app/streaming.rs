@@ -118,15 +118,9 @@ impl App {
                 continue;
             }
             let role = Role::from(m.role.as_str());
-            // Only assistant output may contain our reasoning markers. User
-            // input and tool output are opaque data: stripping them corrupts
-            // literal <think> text in a prompt or a file.
-            let content = if role == Role::Assistant {
-                crate::ui::thinking::strip(&m.content)
-            } else {
-                m.content.clone()
-            };
-            let mut msg = Message::new(role, content);
+            // Reasoning lives in its own field and is never replayed; the
+            // content is sent exactly as saved.
+            let mut msg = Message::new(role, m.content.clone());
             if let Some(id) = &m.tool_call_id {
                 msg = msg.with_tool_call_id(id.clone());
             }
@@ -271,14 +265,9 @@ impl App {
             .as_ref()
             .filter(|view| view.identity == identity)
             .and_then(|view| view.anchor.clone());
-        let mut request = crate::api::types::CompletionRequest::new(messages, model, temperature)
+        let request = crate::api::types::CompletionRequest::new(messages, model, temperature)
             .with_reasoning_effort(reasoning_effort)
             .with_tools(tool_defs);
-        request.context = Some((
-            self.config.provider.clone(),
-            self.config.context.clone(),
-            self.config.context_window,
-        ));
         let (context_tx, context_rx) = mpsc::channel(4);
         self.context_updates = Some(context_rx);
         self.context_preparing = true;
@@ -319,29 +308,23 @@ impl App {
         };
         loop {
             match rx.try_recv() {
-                Ok(StreamEvent::RequestModel(model)) => {
-                    self.receive_context_updates();
-                    self.record_context_model(model);
-                }
                 Ok(StreamEvent::Usage(usage)) => {
                     self.receive_context_updates();
                     self.record_context_usage(usage);
                 }
                 Ok(StreamEvent::Delta(token)) => {
-                    // Tokens are flowing again: the retry countdown is over.
-                    self.retry_state = None;
-                    if self.response.len().saturating_add(token.len()) > MAX_RESPONSE_TEXT_BYTES {
-                        if let Some(task) = self.stream_task.take() {
-                            task.abort();
-                        }
-                        self.tokens = None;
-                        self.pending_tool_calls.clear();
-                        self.truncated_tool_calls.clear();
-                        self.finish_run();
-                        self.push_error("response exceeded the size limit; stopped before using any tool calls".into());
+                    if !self.accept_output(&token) {
                         return;
                     }
                     self.response.push_str(&token);
+                    self.track_reasoning_time();
+                }
+                Ok(StreamEvent::Reasoning(token)) => {
+                    if !self.accept_output(&token) {
+                        return;
+                    }
+                    self.reasoning.push_str(&token);
+                    self.track_reasoning_time();
                 }
                 Ok(StreamEvent::ToolCall(tc)) => {
                     self.retry_state = None;
@@ -358,7 +341,7 @@ impl App {
                             .saturating_add(tc.signature.as_ref().map_or(0, String::len)) > MAX_REQUEST_BYTES
                         || tc.arguments.len() > MAX_TOOL_ARGUMENT_BYTES
                         || tc.id.is_empty() || tc.id.len() > 256 || tc.name.len() > 256
-                        || tc.signature.as_ref().is_some_and(|signature| signature.len() > 64 * 1024)
+                        || tc.signature.as_ref().is_some_and(|signature| signature.len() > MAX_TOOL_ARGUMENT_BYTES)
                         || self.pending_tool_calls.iter().any(|previous| previous.id == tc.id)
                     {
                         if let Some(task) = self.stream_task.take() {
@@ -396,23 +379,30 @@ impl App {
                     });
                 }
                 Ok(StreamEvent::Error(error)) => {
-                    self.receive_context_updates();
-                    self.context_preparing = false;
-                    self.retry_state = None;
-                    self.finish_partial();
-                    self.streaming = false;
-                    self.stream_started = None;
-                    self.pending_tool_calls.clear();
-                    self.truncated_tool_calls.clear();
-                    self.reset_agent_health();
-                    self.push_error(error);
+                    self.fail_stream(error);
                     return;
                 }
                 Err(TryRecvError::Empty) => {
                     self.tokens = Some(rx);
                     return;
                 }
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The stream task owns the sender, so a closed channel
+                    // means it is ending. Check how it ended: a crash must
+                    // not look like a clean, empty answer.
+                    if let Some(task) = self.stream_task.take() {
+                        if !task.is_finished() {
+                            self.stream_task = Some(task);
+                            self.tokens = Some(rx);
+                            return;
+                        }
+                        if task.await.is_err_and(|error| error.is_panic()) {
+                            self.fail_stream("the request stopped unexpectedly (internal error)".into());
+                            return;
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -424,7 +414,7 @@ impl App {
         // Stream finished - check for agent loop
         if self.streaming && !self.pending_tool_calls.is_empty() {
             // Save assistant message with tool calls
-            let response_text = std::mem::take(&mut self.response);
+            let (reasoning, reasoning_secs, response_text) = self.take_output();
             let pending = std::mem::take(&mut self.pending_tool_calls);
             let tool_records: Vec<ToolCallRecord> = pending
                 .iter()
@@ -442,13 +432,13 @@ impl App {
                 })
                 .collect();
 
-            if !response_text.is_empty() {
-                self.cells.push(Cell::Assistant(response_text.clone()));
-            }
+            self.push_assistant_cells(reasoning.as_deref(), reasoning_secs, &response_text);
             for tc in &pending {
                 self.push_tool_call(tc);
             }
-            let saved = self.sessions.add_assistant_with_tools(response_text, tool_records);
+            let saved = self
+                .sessions
+                .add_assistant_with_tools(response_text, reasoning, reasoning_secs, tool_records);
             if !self.report_save(saved) {
                 // Never perform a side effect when we cannot first record
                 // the model's intent for crash-safe history replay.
@@ -481,6 +471,43 @@ impl App {
         }
 
         self.finish_run();
+    }
+
+    /// New output ends the retry countdown. Returns false, after ending the
+    /// run, when the answer and reasoning together would pass the size limit.
+    fn accept_output(&mut self, token: &str) -> bool {
+        self.retry_state = None;
+        let total = self
+            .response
+            .len()
+            .saturating_add(self.reasoning.len())
+            .saturating_add(token.len());
+        if total <= MAX_RESPONSE_TEXT_BYTES {
+            return true;
+        }
+        if let Some(task) = self.stream_task.take() {
+            task.abort();
+        }
+        self.tokens = None;
+        self.pending_tool_calls.clear();
+        self.truncated_tool_calls.clear();
+        self.finish_run();
+        self.push_error("response exceeded the size limit; stopped before using any tool calls".into());
+        false
+    }
+
+    /// End the request with a visible error, keeping any partial answer.
+    fn fail_stream(&mut self, error: String) {
+        self.receive_context_updates();
+        self.context_preparing = false;
+        self.retry_state = None;
+        self.finish_partial();
+        self.streaming = false;
+        self.stream_started = None;
+        self.pending_tool_calls.clear();
+        self.truncated_tool_calls.clear();
+        self.reset_agent_health();
+        self.push_error(error);
     }
 
     /// Whether `call` needs the user's OK before it runs: manual approval
@@ -554,6 +581,9 @@ impl App {
         let Some(mut round) = self.tool_round.take() else {
             return;
         };
+        // Set when a result could not be saved; the remaining calls are
+        // skipped for that reason, not because the user interrupted.
+        let mut save_failed = false;
         loop {
             if let Some(task) = round.in_flight.as_ref() {
                 if !task.is_finished() {
@@ -571,14 +601,20 @@ impl App {
                 let id = round.calls[round.next].id.clone();
                 if !self.record_tool_outcome(&id, outcome, &mut round.failures) {
                     round.cancelled = true;
+                    save_failed = true;
                 }
                 round.next += 1;
                 continue;
             }
 
             if round.cancelled {
+                let note = if save_failed {
+                    "not run: the previous tool result could not be saved"
+                } else {
+                    "interrupted by the user before this tool could run"
+                };
                 for call in round.calls.iter().skip(round.next) {
-                    let note = "interrupted by the user before this tool could run".to_string();
+                    let note = note.to_string();
                     self.push_tool_result(call.id.clone(), note.clone(), true);
                     let saved = self.sessions.add_tool_result(call.id.clone(), note, true);
                     self.report_save(saved);
@@ -623,6 +659,7 @@ impl App {
             if let Some(outcome) = outcome {
                 if !self.record_tool_outcome(&call.id, outcome, &mut round.failures) {
                     round.cancelled = true;
+                    save_failed = true;
                 }
                 round.next += 1;
             }
@@ -690,13 +727,6 @@ impl App {
             Some(format!(
                     "agent stopped: {AGENT_CONSECUTIVE_FAILURE_LIMIT} consecutive rounds failed — check the workspace and try again"
                 ))
-        } else if self.agent_iterations >= self.agent_max_rounds {
-            // Safety net only — healthy runs are stopped by the
-            // guards above, not by this ceiling.
-            Some(format!(
-                    "agent stopped after {} rounds — raise agent.max_rounds in config.json if this task needs more",
-                    self.agent_max_rounds
-                ))
         } else {
             None
         };
@@ -704,14 +734,11 @@ impl App {
         if let Some(reason) = stop_reason {
             self.push_notice(reason);
             self.finish_run();
-        } else {
-            self.agent_iterations += 1;
-            if let Err(e) = self.start_stream() {
-                self.push_error(e.to_string());
-                self.streaming = false;
-                self.stream_started = None;
-                self.reset_agent_health();
-            }
+        } else if let Err(e) = self.start_stream() {
+            self.push_error(e.to_string());
+            self.streaming = false;
+            self.stream_started = None;
+            self.reset_agent_health();
         }
     }
 
@@ -742,7 +769,7 @@ fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize, us
             continue;
         }
         if message.role != Role::Assistant
-            || message.tool_calls.as_ref().map_or(true, Vec::is_empty)
+            || message.tool_calls.as_ref().is_none_or(Vec::is_empty)
         {
             // Reasoning-only assistant turns are empty after stripping.
             if message.role != Role::Assistant || !message.content.is_empty() {
@@ -819,8 +846,12 @@ mod tests {
         StreamEvent::ToolCall(ToolCall::new(id, name, arguments))
     }
 
-    /// Feed one completed stream containing `events` into the app.
+    /// Feed one completed stream containing `events` into the app, in place
+    /// of any real request an earlier round started.
     fn feed(app: &mut App, events: Vec<StreamEvent>) {
+        if let Some(task) = app.stream_task.take() {
+            task.abort();
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         for event in events {
             tx.try_send(event).unwrap();
@@ -860,7 +891,7 @@ mod tests {
     async fn stream_end_preserves_reasoning_only_output() {
         for failed in [false, true] {
             let mut app = test_app();
-            let mut events = vec![StreamEvent::Delta("<think>saved reasoning".into())];
+            let mut events = vec![StreamEvent::Reasoning("saved reasoning".into())];
             if failed {
                 events.push(StreamEvent::Error("generation failed".into()));
             }
@@ -868,15 +899,17 @@ mod tests {
             app.receive_token().await;
 
             assert!(!app.streaming);
-            assert!(app.response.is_empty());
-            assert_eq!(
-                app.cells[0],
-                Cell::Assistant("<think>saved reasoning</think>".into())
-            );
+            assert!(app.response.is_empty() && app.reasoning.is_empty());
+            assert!(matches!(
+                &app.cells[0],
+                Cell::Reasoning(text, Some(_)) if text == "saved reasoning"
+            ));
+            assert!(app.sessions.current().messages[0].reasoning_secs.is_some());
             assert_eq!(app.sessions.current().messages.len(), 1);
+            assert_eq!(app.sessions.current().messages[0].content, "");
             assert_eq!(
-                app.sessions.current().messages[0].content,
-                "<think>saved reasoning</think>"
+                app.sessions.current().messages[0].reasoning.as_deref(),
+                Some("saved reasoning")
             );
             if failed {
                 assert_eq!(app.cells[1], Cell::Error("generation failed".into()));
@@ -890,15 +923,10 @@ mod tests {
     fn replay_omits_empty_assistant_turns_without_tools() {
         let (paired, backfilled, excluded, repaired) = pair_history_tools(vec![
             Message::new(Role::User, "question"),
-            Message::new(
-                Role::Assistant,
-                crate::ui::thinking::strip("<think>saved reasoning</think>"),
-            ),
+            // A reasoning-only turn: its saved content is empty.
+            Message::new(Role::Assistant, ""),
             Message::new(Role::Assistant, "").with_tool_calls(vec![]),
-            Message::new(
-                Role::Assistant,
-                crate::ui::thinking::strip("<think>reasoning</think>partial answer"),
-            ),
+            Message::new(Role::Assistant, "partial answer"),
             Message::new(Role::User, "next question"),
         ]);
         assert_eq!((backfilled, excluded, repaired), (0, 0, 0));
@@ -1173,42 +1201,19 @@ mod tests {
         // The loop tried to continue, the restart failed (no API key), and
         // the agent stopped with a reported error instead of looping.
         assert!(!app.streaming);
-        assert_eq!(app.agent_iterations, 0);
         assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
     }
 
     #[tokio::test]
-    async fn agent_loop_stops_at_the_configured_ceiling() {
-        let mut app = agent_app("ceiling");
-        app.agent_iterations = app.agent_max_rounds;
-        feed(&mut app, vec![tool_call_event("c1", "list_files", "{}")]);
-        settle(&mut app).await;
-
-        // The final round's tool still ran and its result was recorded…
-        assert!(app
-            .cells
-            .iter()
-            .any(|c| matches!(c, Cell::ToolResult { .. })));
-        // …but no further LLM request was started and the agent stopped.
-        assert!(!app.streaming);
-        assert_eq!(app.agent_iterations, 0);
-        assert!(app.cells.iter().any(|c| matches!(
-            c,
-            Cell::Notice(text) if text.contains("agent stopped") && text.contains("max_rounds")
-        )));
-    }
-
-    #[tokio::test]
-    async fn successful_rounds_run_until_the_ceiling() {
-        // Restart streams start with the runtime API key set; the
-        // endpoint is a closed local port that fails
-        // fast), so the agent loop really runs round after round — exactly
-        // the setup that would spin forever without a backstop. Identical
-        // SUCCEEDING rounds must not trip the stagnation guard.
-        let mut config: Config = serde_json::from_str(
-            r#"{"provider":"openai","base_url":"http://127.0.0.1:9/v1","agent":{"max_rounds":12}}"#,
-        )
-        .unwrap();
+    async fn successful_rounds_keep_going_without_a_round_limit() {
+        // Restart streams start with the runtime API key set against a
+        // closed local port, so the agent loop really runs round after
+        // round. Identical SUCCEEDING rounds must not trip the stagnation
+        // guard, and nothing stops a healthy run after a fixed count (the
+        // old ceiling was 50).
+        let mut config: Config =
+            serde_json::from_str(r#"{"provider":"openai","base_url":"http://127.0.0.1:9/v1"}"#)
+                .unwrap();
         config.api_key = Some("test-key".into()); // runtime-only field
         let mut app = App::new(config, SessionManager::for_tests());
         let dir = std::env::temp_dir().join(format!("chatTUI_loop_many_{}", std::process::id()));
@@ -1217,59 +1222,19 @@ mod tests {
         app.sandbox.set_target(dir.to_str().unwrap()).unwrap();
         app.agent_mode = true;
 
-        let mut rounds = 0;
-        loop {
-            // The round counter may reach but never exceed the ceiling.
-            assert!(
-                app.agent_iterations <= app.agent_max_rounds,
-                "round counter exceeded its ceiling"
-            );
+        for round in 0..60 {
             feed(
                 &mut app,
-                vec![tool_call_event(&format!("c{rounds}"), "list_files", "{}")],
+                vec![tool_call_event(&format!("c{round}"), "list_files", "{}")],
             );
             settle(&mut app).await;
-            rounds += 1;
-            assert!(rounds < 100, "agent loop failed to terminate");
-            if !app.streaming {
-                break;
-            }
+            assert!(app.streaming, "agent stopped after {} healthy rounds", round + 1);
         }
-
-        assert_eq!(rounds, app.agent_max_rounds + 1);
-        assert!(app.cells.iter().any(|c| matches!(
+        assert!(!app.cells.iter().any(|c| matches!(
             c,
             Cell::Notice(text) if text.contains("agent stopped")
         )));
-        assert_eq!(app.agent_iterations, 0);
-    }
-
-    #[tokio::test]
-    async fn tool_errors_cannot_bypass_the_iteration_limit() {
-        // Every round fails (permission denied); the counter must still
-        // advance and the loop must still terminate.
-        let mut app = agent_app("errors-bounded");
-        app.sandbox.config.permission_mode = PermissionMode::ReadOnly;
-        let rounds = 3;
-        for round in 0..rounds {
-            assert!(app.agent_iterations < app.agent_max_rounds);
-            feed(
-                &mut app,
-                vec![tool_call_event(
-                    &format!("c{round}"),
-                    "write_file",
-                    r#"{"path":"x","content":"y"}"#,
-                )],
-            );
-            settle(&mut app).await;
-            assert!(!app.streaming);
-            assert!(app.cells.iter().any(|c| matches!(
-                c,
-                Cell::ToolResult { is_error: true, content, .. }
-                    if content.contains("permission denied")
-            )));
-        }
-        assert!(!app.streaming);
+        app.interrupt();
     }
 
     #[tokio::test]
@@ -1316,14 +1281,18 @@ mod tests {
 
     #[tokio::test]
     async fn replay_repairs_truncated_arguments_and_missing_tool_results() {
-        let mut config = Config::default();
-        config.api_key = Some("test-key".into());
-        config.base_url = "http://127.0.0.1:9/v1".into();
+        let config = Config {
+            api_key: Some("test-key".into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            ..Default::default()
+        };
         let mut app = App::new(config, SessionManager::for_tests());
 
         // Doubly broken history: unterminated arguments AND no tool result.
         app.sessions.add_assistant_with_tools(
-            "",
+            String::new(),
+            None,
+            None,
             vec![ToolCallRecord {
                 id: "c1".into(),
                 name: "edit_file".into(),
@@ -1343,6 +1312,131 @@ mod tests {
             Cell::Notice(text) if text.contains("backfilled 1 missing tool result")
         )));
         app.interrupt();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_shell_command_does_not_cancel_the_rest_of_its_round() {
+        let mut app = agent_app("bash-then-list");
+        app.sandbox.config.permission_mode = PermissionMode::FullAuto;
+        feed(
+            &mut app,
+            vec![
+                tool_call_event("c1", "bash", r#"{"command":"echo hi"}"#),
+                tool_call_event("c2", "list_files", "{}"),
+            ],
+        );
+        settle(&mut app).await;
+        assert_eq!(saved_tool_result_ids(&app), vec!["c1", "c2"]);
+        assert!(
+            !app.cells.iter().any(|c| matches!(c, Cell::ToolResult { is_error: true, .. })),
+            "a call after a successful shell command failed: {:?}",
+            app.cells
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_task_becomes_an_error_result() {
+        // Release builds now unwind, so a tool task that panics must end as
+        // a recorded tool error rather than killing the app.
+        let mut app = agent_app("tool-panic");
+        app.sandbox.config.permission_mode = PermissionMode::FullAuto;
+        app.manual_approval = true; // park the write on its approval prompt
+        feed(
+            &mut app,
+            vec![tool_call_event("c1", "write_file", r#"{"path":"x","content":"y"}"#)],
+        );
+        settle(&mut app).await;
+        assert!(app.awaiting_approval());
+        app.tool_round.as_mut().unwrap().in_flight =
+            Some(tokio::spawn(async { panic!("simulated tool crash") }));
+        settle(&mut app).await;
+        assert_eq!(saved_tool_result_ids(&app), vec!["c1"]);
+        assert!(app.cells.iter().any(|c| matches!(
+            c,
+            Cell::ToolResult { is_error: true, content, .. } if content.contains("stopped unexpectedly")
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_mid_round_is_not_reported_as_a_user_interrupt() {
+        let mut app = agent_app("save-fails");
+        feed(
+            &mut app,
+            vec![
+                tool_call_event("c1", "list_files", "{}"),
+                tool_call_event("c2", "list_files", "{}"),
+            ],
+        );
+        app.receive_token().await; // saves the calls and starts c1
+        assert!(app.has_inflight_tool());
+        app.sessions.break_saves_for_tests();
+        settle(&mut app).await;
+        assert!(!app.streaming);
+        assert!(app.cells.iter().any(|c| matches!(
+            c,
+            Cell::ToolResult { content, .. } if content.contains("could not be saved")
+        )));
+        assert!(!app.cells.iter().any(|c| matches!(
+            c,
+            Cell::ToolResult { content, .. } if content.contains("interrupted by the user")
+        )));
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_timed_until_the_answer_starts() {
+        let mut app = test_app();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        app.streaming = true;
+        app.tokens = Some(rx);
+        tx.try_send(StreamEvent::Reasoning("plan".into())).unwrap();
+        app.receive_token().await;
+        assert!(app.reasoning_started.is_some());
+        assert_eq!(app.reasoning_secs, None);
+        tx.try_send(StreamEvent::Delta("answer".into())).unwrap();
+        app.receive_token().await;
+        assert_eq!(app.reasoning_secs, Some(0));
+        drop(tx);
+        app.receive_token().await;
+        assert_eq!(app.cells[0], Cell::Reasoning("plan".into(), Some(0)));
+        assert_eq!(app.sessions.current().messages[0].reasoning_secs, Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_mentions_think_tags_is_shown_and_saved_in_full() {
+        let mut app = test_app();
+        let text = "Wrap reasoning in `<think>` tags, like <think>this</think>.";
+        feed(&mut app, vec![StreamEvent::Delta(text.into())]);
+        app.receive_token().await;
+        assert_eq!(app.cells, vec![Cell::Assistant(text.into())]);
+        assert_eq!(app.sessions.current().messages[0].content, text);
+        assert_eq!(app.sessions.current().messages[0].reasoning, None);
+    }
+
+    #[tokio::test]
+    async fn a_crashed_stream_task_is_reported_not_treated_as_a_clean_end() {
+        let mut app = test_app();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(StreamEvent::Delta("partial".into())).unwrap();
+        app.streaming = true;
+        app.tokens = Some(rx);
+        app.stream_task = Some(tokio::spawn(async move {
+            let _tx = tx;
+            panic!("simulated stream task crash");
+        }));
+        for _ in 0..100 {
+            app.receive_token().await;
+            if !app.streaming {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!app.streaming);
+        assert!(app.cells.contains(&Cell::Assistant("partial".into())));
+        assert!(app.cells.iter().any(|c| matches!(
+            c,
+            Cell::Error(text) if text.contains("stopped unexpectedly")
+        )));
     }
 
     /// An app with a satisfied API key (pointed at a closed endpoint), a
@@ -1380,7 +1474,6 @@ mod tests {
 
         // Third identical failing round: the stagnation guard stops the run.
         assert!(!app.streaming);
-        assert_eq!(app.agent_iterations, 0);
         assert!(app.cells.iter().any(|c| matches!(
             c,
             Cell::Notice(text) if text.contains("not making progress")

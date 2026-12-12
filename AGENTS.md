@@ -6,7 +6,7 @@ chatTUI is a terminal based harness in Rust
 
 Primary engineering direction: build in a Rust-way / Rust-like style.
 
-Project structure and module layout guide: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Project structure and module layout guide: [docs/architecture.md](docs/architecture.md).
 
 ## Agent instruction principles
 
@@ -48,24 +48,13 @@ Project structure and module layout guide: [docs/ARCHITECTURE.md](docs/ARCHITECT
 Test and quality gate is mandatory:
 
 - every code change must be written with tests;
-
-
+- `cargo test` must pass;
+- `cargo clippy --all-targets -- -D warnings` must pass.
 
 ## Documentation rules
 
 1. `docs/` is for project-wide, high-level documentation (module organization, hotkey conventions, architectural decisions, etc.).
 
-   
-2. Any text that introduces the project (a description, a heading, an announcement, a catalogue submission) follows [docs/NAMING.md](docs/NAMING.md).
-
-   
-   - Hotkeys: adding, changing or removing a default hotkey updates the Hotkeys tables. The forum topic list keys and the list refresh keys (`R`) stay out of the tables.
-   - Features: a capability that no existing Features item covers gets a new item; an improvement to a listed capability changes nothing. When it is unclear which one a change is, ask the user.
-
-
-
 ## UI principles
 
 1. Performance and speed are a priority: prefer fast paths in architecture and implementation decisions; minimize latency visible to the user.
-
-## 

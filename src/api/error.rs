@@ -17,12 +17,12 @@ impl std::error::Error for ContextLimitError {}
 /// Decide how the orchestrator should react to a failed chat attempt.
 ///
 /// - [`Failure::Transient`] — the same model may answer fine if asked again:
-///   network trouble, HTTP 408/429/5xx. The orchestrator retries the same
-///   model with backoff before falling back to other models.
-/// - [`Failure::Retryable`] — this specific model is the problem (missing,
-///   decommissioned, overloaded); a different model may succeed.
-/// - [`Failure::Fatal`] — no retry and no other model can help (rejected
-///   credentials, protocol errors).
+///   network trouble, HTTP 408/429/5xx, or a "busy / overloaded" message.
+///   The orchestrator retries the same model with backoff.
+/// - [`Failure::ContextLimit`] — the conversation is too big for the model.
+/// - [`Failure::Fatal`] — retrying will not help (rejected credentials, a
+///   rejected request, an unknown model, protocol errors). The error is
+///   shown to the user.
 ///
 /// `status` is the HTTP status, or `0` when the API failed inside a 200-OK
 /// stream and only the error text is known.
@@ -89,52 +89,19 @@ pub(crate) fn classify_failure(status: u16, body: &str) -> Failure {
         ));
     }
 
-    // These statuses are the API saying "not this model / not right now":
-    // bad requests against the model, missing models, payload problems. A
-    // different model may well work.
-    if matches!(status, 400 | 404 | 409 | 422 | 425) {
-        return Failure::Retryable(compact_failure(
-            "the model rejected the request",
-            status,
-            body,
-        ));
-    }
-
-    // Any other status can still mean "model busy / gone" if the body says
-    // so, like the usual "currently experiencing high demand" line. Also the
-    // only signal available for status-less, mid-stream API errors.
-    const MODEL_TROUBLE: &[&str] = &[
+    // A busy or overloaded model with no retry status (common for errors
+    // inside a 200-OK stream): the same model may answer a moment later.
+    const BUSY: &[&str] = &[
         "high demand",
         "overload",
         "at capacity",
-        "capacity",
-        "busy",
+        "temporarily unavailable",
+        "try again",
         "rate limit",
         "too many requests",
-        "quota",
-        "temporarily unavailable",
-        "unavailable",
-        "try again",
-        "model not found",
-        "does not exist",
-        "invalid model",
-        "not a valid model",
-        "no longer available",
-        "not available",
-        "decommissioned",
-        "deprecated",
     ];
-    if MODEL_TROUBLE.iter().any(|phrase| lower.contains(phrase)) {
-        return Failure::Retryable(compact_failure("the model is not available", status, body));
-    }
-
-    // Project/key valid but this model is not enabled (common on 403).
-    if status == 403 && (lower.contains("model") || lower.contains("does not have access")) {
-        return Failure::Retryable(compact_failure(
-            "the model rejected the request",
-            status,
-            body,
-        ));
+    if BUSY.iter().any(|phrase| lower.contains(phrase)) {
+        return Failure::Transient(compact_failure("the model is busy", status, body));
     }
 
     Failure::Fatal(compact_failure("the request failed", status, body))
@@ -205,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_transient_retryable_and_fatal_failures() {
+    fn classifies_transient_and_fatal_failures() {
         // Server-side trouble and throttling → retry the same model first.
         assert!(matches!(
             classify_failure(503, "The model is currently experiencing high demand"),
@@ -228,10 +195,11 @@ mod tests {
             Failure::Transient(_)
         ));
 
-        // Bad request for the model → try another one.
+        // A rejected request or unknown model is reported, never retried
+        // and never sent to another model.
         assert!(matches!(
             classify_failure(400, "{\"error\":{\"message\":\"Model not found\"}}"),
-            Failure::Retryable(_)
+            Failure::Fatal(_)
         ));
 
         // Credentials never get better by retrying or switching models.
@@ -252,14 +220,14 @@ mod tests {
                 403,
                 "Project `proj_x` does not have access to model `acme-model-1`"
             ),
-            Failure::Retryable(_)
+            Failure::Fatal(_)
         ));
 
-        // Mid-stream failure texts (status 0) follow the phrase rules: the
-        // classic "high demand" line is model trouble, unknown text is fatal.
+        // Mid-stream failure texts (status 0): a busy model is retried,
+        // unknown text is fatal.
         assert!(matches!(
             classify_failure(0, "Model is currently getting high demand, try later"),
-            Failure::Retryable(_)
+            Failure::Transient(_)
         ));
         assert!(matches!(
             classify_failure(0, "unknown Explosion"),

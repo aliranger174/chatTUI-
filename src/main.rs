@@ -5,6 +5,8 @@ mod code;
 mod config;
 mod context;
 mod paths;
+// The sandbox is on hold for a redesign; remove this allow with it.
+#[allow(clippy::all)]
 mod sandbox;
 mod session;
 mod tools;
@@ -14,7 +16,7 @@ use anyhow::{Context, Result};
 use app::App;
 use config::Config;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -31,16 +33,23 @@ async fn main() -> Result<()> {
     let sessions = SessionManager::load()?;
     let mut app = App::new(config, sessions);
     let mut terminal = setup_terminal()?;
-    // Abort-profile panics do not run Drop. Only a panic on the terminal's
-    // owning thread should restore it; a worker panic may be recoverable.
+    // A panic on the terminal's thread ends the app: restore the terminal
+    // before the message prints. A panic in a background task unwinds into
+    // a task error that the app shows as a failed request or tool; printing
+    // it here as well would draw over the screen.
     let ui_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == ui_thread {
-            let _ = execute!(stdout(), event::DisableBracketedPaste, LeaveAlternateScreen);
+            let _ = execute!(
+                stdout(),
+                event::DisableMouseCapture,
+                event::DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode();
+            previous_hook(info);
         }
-        previous_hook(info);
     }));
     let result = run(&mut terminal.terminal, &mut app).await;
     let restore = terminal.restore();
@@ -77,15 +86,29 @@ fn apply_cli_args(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// Transcript lines one mouse-wheel notch scrolls.
+const MOUSE_SCROLL_LINES: i32 = 3;
+
 async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    // Redraw only when something can have changed: after input, and every
+    // tick while work or an animation is running (plus one tick after it
+    // stops, to draw the final state). An idle app draws nothing.
+    let mut dirty = true;
+    let mut was_animating = false;
     loop {
         app.receive_token().await;
         app.receive_models();
         app.receive_clipboard().await;
-        terminal.draw(|frame| ui::render(frame, app))?;
+        let animating = app.is_animating();
+        if dirty || animating || was_animating {
+            terminal.draw(|frame| ui::render(frame, app))?;
+            dirty = false;
+        }
+        was_animating = animating;
 
         if event::poll(Duration::from_millis(50))? {
             loop {
+                dirty = true;
                 match event::read()? {
                     Event::Key(key) => {
                         // Windows sends a Press *and* a Release event per keystroke; only the
@@ -94,6 +117,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
                             return Ok(());
                         }
                     }
+                    Event::Mouse(mouse) => handle_mouse(app, mouse),
                     Event::Paste(text) => app.paste(&text),
                     _ => {}
                 }
@@ -114,6 +138,20 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
                 return Ok(());
             }
         }
+    }
+}
+
+/// The mouse wheel scrolls the transcript. Overlays are keyboard-driven,
+/// so the wheel does nothing while one is open; other mouse events are
+/// ignored.
+fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    if app.overlay.is_some() {
+        return;
+    }
+    match mouse.kind {
+        MouseEventKind::ScrollUp => app.scroll(MOUSE_SCROLL_LINES),
+        MouseEventKind::ScrollDown => app.scroll(-MOUSE_SCROLL_LINES),
+        _ => {}
     }
 }
 
@@ -339,14 +377,21 @@ struct TerminalState {
     raw: bool,
     alternate: bool,
     paste: bool,
+    mouse: bool,
 }
 
 impl TerminalState {
     fn restore(&mut self) -> Result<()> {
         let mut first_error = None;
+        if self.mouse {
+            if let Err(error) = execute!(stdout(), event::DisableMouseCapture) {
+                first_error = Some(error);
+            }
+            self.mouse = false;
+        }
         if self.paste {
             if let Err(error) = execute!(stdout(), event::DisableBracketedPaste) {
-                first_error = Some(error);
+                if first_error.is_none() { first_error = Some(error); }
             }
             self.paste = false;
         }
@@ -398,6 +443,11 @@ fn setup_terminal() -> Result<TerminalGuard> {
     state.alternate = true;
     execute!(stdout(), event::EnableBracketedPaste)?;
     state.paste = true;
+    // Capture the mouse so the wheel scrolls the transcript. Without it many
+    // terminals turn the wheel into Up/Down keys, which recall old prompts.
+    // Text selection then needs Shift+drag (Option+drag in iTerm2).
+    execute!(stdout(), event::EnableMouseCapture)?;
+    state.mouse = true;
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     Ok(TerminalGuard { terminal, state })
 }
@@ -481,5 +531,25 @@ mod tests {
 
         assert_eq!(app.config.reasoning_effort, ReasoningEffort::Off);
         assert!(app.overlay.is_none());
+    }
+
+    fn wheel(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_the_transcript_but_not_an_open_overlay() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        assert_eq!(app.scroll_from_bottom, 2 * MOUSE_SCROLL_LINES as u16);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown));
+        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
+        // The wheel never moves the prompt-recall history.
+        assert!(app.composer.is_empty());
+
+        app.overlay = Some(app::Overlay::Shortcuts);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
     }
 }

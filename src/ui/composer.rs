@@ -23,7 +23,7 @@ struct Layout {
 /// Number of wrapped rows the composer needs at `width`.
 pub fn row_count(app: &App, width: u16) -> u16 {
     let rows = layout(app, width.max(4) as usize).rows.len();
-    rows.min(MAX_COMPOSER_ROWS).max(1) as u16
+    rows.clamp(1, MAX_COMPOSER_ROWS) as u16
 }
 
 /// Wrap the composer text and locate the cursor inside the wrapped rows.
@@ -334,9 +334,11 @@ mod tests {
 
     #[test]
     fn footer_shows_active_model_and_reasoning_effort_on_the_left() {
-        let mut config = Config::default();
-        config.model = "openai/o3-mini".into();
-        config.reasoning_effort = crate::api::types::ReasoningEffort::High;
+        let config = Config {
+            model: "openai/o3-mini".into(),
+            reasoning_effort: crate::api::types::ReasoningEffort::High,
+            ..Default::default()
+        };
         let app = App::new(config, SessionManager::for_tests());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
         terminal.draw(|frame| {

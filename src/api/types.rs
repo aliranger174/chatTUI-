@@ -78,14 +78,16 @@ pub struct TokenUsage {
 }
 
 /// Events streamed back from a chat request. Errors end the stream; notices
-/// are informational rows (e.g. a model-fallback announcement) that appear in
-/// the transcript while the stream keeps going.
+/// are informational rows (e.g. a retry announcement) that appear in the
+/// transcript while the stream keeps going.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
-    RequestModel(String),
     Usage(TokenUsage),
     /// A piece of assistant text.
     Delta(String),
+    /// A piece of the model's reasoning: shown apart from the answer, saved
+    /// in its own field, never sent back to the API.
+    Reasoning(String),
     /// A completed tool call.
     ToolCall(ToolCall),
     /// Progress information, shown as a quiet transcript row.
@@ -108,16 +110,12 @@ pub enum StreamEvent {
 pub enum Failure {
     ContextLimit(String),
     /// The same model may answer fine if asked again: network failures,
-    /// connect problems, idle timeouts, HTTP 408/429/5xx. The orchestrator
-    /// retries the *same* model with backoff before considering other
-    /// models.
+    /// connect problems, idle timeouts, HTTP 408/429/5xx, a busy model. The
+    /// orchestrator retries the *same* model with backoff.
     Transient(String),
-    /// This specific model is the problem: bad requests against it, missing
-    /// or decommissioned models, "high demand"/overload. Another model may
-    /// succeed.
-    Retryable(String),
-    /// Switching models will not help: rejected credentials, protocol
-    /// errors, a stream that broke after output started.
+    /// Retrying will not help: rejected credentials, a rejected request or
+    /// unknown model, protocol errors, a stream that broke after output
+    /// started. The request ends with this error.
     Fatal(String),
 }
 
@@ -128,13 +126,8 @@ pub const MAX_TOOL_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// How many models a single message may try before giving up: the requested
-/// model plus up to three fallbacks.
-pub const MAX_MODELS_PER_SEND: usize = 4;
-
-/// How many times a single message may retry the *same* model on
-/// [`Failure::Transient`] errors (network, timeouts, throttling) before the
-/// orchestrator falls back to other models.
+/// How many attempts a single message gets on [`Failure::Transient`] errors
+/// (network, timeouts, throttling) before the error is reported.
 pub const MAX_RETRIES_PER_MODEL: usize = 3;
 
 /// A message's speaker. Each backend maps these onto its own wire roles
@@ -205,17 +198,16 @@ impl Message {
 pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub model: String,
-    pub temperature: f32,
+    /// `None` leaves the provider's own default in place.
+    pub temperature: Option<f32>,
     pub reasoning_effort: ReasoningEffort,
     pub tools: Vec<ToolDefinition>,
     pub tool_choice: Option<String>, // "auto", "none", etc.
     pub max_output_tokens: u64,
-    /// Context-managed requests recheck every fallback model before sending.
-    pub context: Option<(String, crate::context::ContextConfig, Option<usize>)>,
 }
 
 impl CompletionRequest {
-    pub fn new(messages: Vec<Message>, model: String, temperature: f32) -> Self {
+    pub fn new(messages: Vec<Message>, model: String, temperature: Option<f32>) -> Self {
         Self {
             messages,
             model,
@@ -224,7 +216,6 @@ impl CompletionRequest {
             tools: Vec::new(),
             tool_choice: None,
             max_output_tokens: crate::context::OUTPUT_RESERVE as u64,
-            context: None,
         }
     }
 
@@ -240,6 +231,28 @@ impl CompletionRequest {
         self.reasoning_effort = reasoning_effort;
         self
     }
+}
+
+/// Split reasoning that a model wrote inline at the very start of its answer
+/// (`<think>…</think>answer`, as local reasoning models do) from the answer.
+/// Only leading blocks count: a `<think>` later in an answer is plain text.
+/// An unclosed leading block is all reasoning.
+pub fn split_inline_reasoning(text: &str) -> (String, &str) {
+    let mut reasoning = String::new();
+    let mut rest = text;
+    while let Some(inner) = rest.trim_start().strip_prefix("<think>") {
+        let (thought, after) = inner.split_once("</think>").unwrap_or((inner, ""));
+        let thought = thought.trim();
+        if !thought.is_empty() {
+            if !reasoning.is_empty() {
+                reasoning.push_str("\n\n");
+            }
+            reasoning.push_str(thought);
+        }
+        rest = after;
+    }
+    let answer = if rest.len() < text.len() { rest.trim_start() } else { text };
+    (reasoning, answer)
 }
 
 #[cfg(test)]
@@ -264,8 +277,22 @@ mod tests {
 
     #[test]
     fn completion_request_keeps_reasoning_effort() {
-        let request = CompletionRequest::new(vec![], "model".into(), 0.7)
+        let request = CompletionRequest::new(vec![], "model".into(), None)
             .with_reasoning_effort(ReasoningEffort::High);
         assert_eq!(request.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn only_leading_think_blocks_are_split_off_as_reasoning() {
+        assert_eq!(split_inline_reasoning("<think>plan</think>\nAnswer"), ("plan".into(), "Answer"));
+        assert_eq!(split_inline_reasoning("<think>still going"), ("still going".into(), ""));
+        assert_eq!(
+            split_inline_reasoning("<think>a</think><think>b</think>done"),
+            ("a\n\nb".into(), "done")
+        );
+        // A <think> later in the answer is ordinary text.
+        let quoted = "Wrap it in <think>…</think> tags.";
+        assert_eq!(split_inline_reasoning(quoted), (String::new(), quoted));
+        assert_eq!(split_inline_reasoning("plain"), (String::new(), "plain"));
     }
 }

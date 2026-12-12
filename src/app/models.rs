@@ -136,8 +136,8 @@ impl App {
     /// model resolved against the endpoint's live list (a free model first,
     /// e.g. `free/…` on gateways that publish a free namespace). When it
     /// finishes, the active model is set to the best available match, unless
-    /// the user has picked one themselves. Failures stay quiet: the send-time
-    /// model fallback still covers an empty choice.
+    /// the user has picked one themselves. Failures stay quiet: the
+    /// configured or built-in model stays in place.
     pub(crate) fn request_available_default(&mut self) {
         // Custom providers are the availability-based ones; the built-ins
         // (OpenAI, Anthropic, Gemini) keep their static default models.
@@ -175,58 +175,52 @@ impl App {
             return;
         }
         let mut rx = self.models_rx.take().expect("checked above");
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(ids)) => {
-                    let auto = self.models_fetch_auto;
-                    self.models.ids = ids;
-                    self.models.loading = false;
+        match rx.try_recv() {
+            Ok(Ok(ids)) => {
+                let auto = self.models_fetch_auto;
+                self.models.ids = ids;
+                self.models.loading = false;
+                self.models.error = None;
+                self.models.fetched_at = Some(Instant::now());
+                self.models_fetch_auto = false;
+                if auto {
+                    // Background availability check: point the active
+                    // model at the best model the endpoint actually
+                    // offers. The fetched list doubles as the `/model`
+                    // picker's cache.
+                    self.apply_available_default();
+                }
+                // The fetch sends exactly one message and then closes the
+                // channel: drop the receiver with it, so a later poll
+                // can't mistake that close for a failed fetch.
+                self.retarget_models_overlay();
+            }
+            Ok(Err(error)) => {
+                let auto = self.models_fetch_auto;
+                self.models_fetch_auto = false;
+                self.models.loading = false;
+                if auto {
+                    // A background default-model check failed quietly:
+                    // keep the built-in default instead of surfacing an
+                    // error.
                     self.models.error = None;
-                    self.models.fetched_at = Some(Instant::now());
-                    self.models_fetch_auto = false;
-                    if auto {
-                        // Background availability check: point the active
-                        // model at the best model the endpoint actually
-                        // offers. The fetched list doubles as the `/model`
-                        // picker's cache.
-                        self.apply_available_default();
-                    }
-                    // The fetch sends exactly one message and then closes the
-                    // channel: drop the receiver with it, so a later poll
-                    // can't mistake that close for a failed fetch.
-                    self.retarget_models_overlay();
-                    return;
+                } else {
+                    self.models.error = Some(error.to_string());
                 }
-                Ok(Err(error)) => {
-                    let auto = self.models_fetch_auto;
-                    self.models_fetch_auto = false;
-                    self.models.loading = false;
-                    if auto {
-                        // A background default-model check failed quietly:
-                        // keep the built-in default (the send-time fallback
-                        // still covers it) instead of surfacing an error.
-                        self.models.error = None;
-                    } else {
-                        self.models.error = Some(error.to_string());
-                    }
-                    return;
-                }
-                Err(TryRecvError::Empty) => {
-                    // Still in flight; poll again next frame.
-                    self.models_rx = Some(rx);
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    // Only reachable when the task ended without sending a
-                    // result at all (it always sends one), so this is a real
-                    // failure and not the normal end of a completed fetch.
-                    let auto = self.models_fetch_auto;
-                    self.models_fetch_auto = false;
-                    self.models.loading = false;
-                    if !auto {
-                        self.models.error = Some("model list fetch ended unexpectedly".into());
-                    }
-                    return;
+            }
+            Err(TryRecvError::Empty) => {
+                // Still in flight; poll again next frame.
+                self.models_rx = Some(rx);
+            }
+            Err(TryRecvError::Disconnected) => {
+                // Only reachable when the task ended without sending a
+                // result at all (it always sends one), so this is a real
+                // failure and not the normal end of a completed fetch.
+                let auto = self.models_fetch_auto;
+                self.models_fetch_auto = false;
+                self.models.loading = false;
+                if !auto {
+                    self.models.error = Some("model list fetch ended unexpectedly".into());
                 }
             }
         }

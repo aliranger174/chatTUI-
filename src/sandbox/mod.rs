@@ -499,15 +499,19 @@ impl Sandbox {
             // The worker alone owns spawn, process-group signals and wait.
             // Dropping this future sets the flag even when the Tokio task is
             // aborted; it cannot miss a PID publication between threads.
-            let _cancel_on_drop = CancelOnDrop(cancel.clone());
-            let outcome = tokio::task::spawn_blocking(move || {
+            let mut cancel_on_drop = CancelOnDrop(Some(cancel.clone()));
+            let joined = tokio::task::spawn_blocking(move || {
                 run_shell_process(
                     &cmd, &workspace, isolation, network_enabled, &roots, &cancel, timeout,
                 )
             })
-            .await
-            .context("shell worker failed")?
-            .map_err(|message| anyhow!("{message}"))?;
+            .await;
+            // The worker is done: the flag is shared by the whole tool
+            // round, so a normal finish must not cancel the calls after it.
+            cancel_on_drop.0 = None;
+            let outcome = joined
+                .context("shell worker failed")?
+                .map_err(|message| anyhow!("{message}"))?;
             let text = format_shell_parts(
                 &outcome.stdout,
                 &outcome.stderr,
@@ -865,12 +869,14 @@ fn canonicalize_deepest(path: &Path) -> PathBuf {
 
 /// Cancelling an async task must also stop its non-abortable shell worker.
 #[cfg(unix)]
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
 
 #[cfg(unix)]
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        if let Some(cancel) = &self.0 {
+            cancel.store(true, Ordering::SeqCst);
+        }
     }
 }
 

@@ -10,22 +10,19 @@ use std::hash::{Hash, Hasher};
 pub const OUTPUT_RESERVE: usize = 8192;
 const TOOL_RESERVE: usize = 2048;
 pub const SUMMARY_OUTPUT: usize = 2048;
-const UNKNOWN_WINDOW: usize = 32768;
+/// Every model's window unless `/context` or `context.model_windows` sets
+/// one. Guessing high is safe: a provider "context too long" rejection
+/// triggers one compact-and-retry.
+const DEFAULT_WINDOW: usize = 128_000;
 pub const OMITTED_TOOL_RESULT: &str =
     "[Old tool output omitted from API context; full result remains in saved history.]";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextConfig {
     /// Exact provider/model keys; no matching across unrelated gateways.
     #[serde(default)]
     pub model_windows: BTreeMap<String, usize>,
-}
-
-impl ContextConfig {
-    pub fn is_default(&self) -> bool {
-        self.model_windows.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,29 +46,18 @@ impl Budget {
         config: &ContextConfig,
         context_window: Option<usize>,
     ) -> Result<Self> {
-        let known = match (provider, model.strip_prefix("models/").unwrap_or(model)) {
-            ("openai", "gpt-4o" | "gpt-4o-mini") => Some(128000),
-            ("anthropic", "claude-sonnet-4-5" | "claude-opus-4-5" | "claude-haiku-4-5") => {
-                Some(200000)
-            }
-            ("gemini", "gemini-2.5-flash" | "gemini-2.5-pro") => Some(1048576),
-            _ => None,
-        };
         let configured = config
             .model_windows
             .get(&format!("{provider}/{model}"))
             .copied();
-        let limit = context_window
-            .or(configured)
-            .or(known)
-            .unwrap_or(UNKNOWN_WINDOW);
+        let limit = context_window.or(configured).unwrap_or(DEFAULT_WINDOW);
         let reserve = OUTPUT_RESERVE + TOOL_RESERVE + limit / 20;
         ensure!(limit > reserve + 512,
             "context window must exceed response/tool reserves; use /context <tokens> or fix context.model_windows for {provider}/{model}");
         Ok(Self {
             limit,
             input: limit - reserve,
-            assumed: context_window.is_none() && configured.is_none() && known.is_none(),
+            assumed: context_window.is_none() && configured.is_none(),
         })
     }
 }
@@ -334,7 +320,7 @@ pub async fn prepare(
             report,
         });
     }
-    let target = (budget.input / 3).min(20000).saturating_mul(estimated)
+    let target = (budget.input / 3).saturating_mul(estimated)
         / report.input_tokens.max(estimated).max(1);
     let target = if focus.is_some() {
         target.min(estimated / 2)
@@ -437,7 +423,7 @@ pub(crate) mod fixtures {
 
     impl ChatBackend for CapturingBackend {
         fn list_models(&self) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + '_>> {
-            Box::pin(async { panic!("context failures must not trigger model fallback") })
+            Box::pin(async { panic!("context failures must not fetch the model list") })
         }
 
         fn stream_completion(
@@ -521,11 +507,12 @@ pub(crate) mod fixtures {
     }
 
     pub fn request(source: &ContextInput) -> CompletionRequest {
-        CompletionRequest::new(source.messages.clone(), "fixture-model".into(), 0.7)
+        CompletionRequest::new(source.messages.clone(), "fixture-model".into(), None)
     }
 
+    /// A small explicit window, so `long_chat` needs compaction.
     pub fn budget() -> Budget {
-        Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), None).unwrap()
+        Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), Some(32768)).unwrap()
     }
 }
 
@@ -666,6 +653,47 @@ mod tests {
         assert_eq!(requests[0].max_output_tokens, SUMMARY_OUTPUT as u64);
         assert!(estimate(&requests[0].messages, &[]) + SUMMARY_OUTPUT < fixtures::budget().limit);
         assert!(prepared.report.summary_usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_default_window_sends_a_long_chat_without_compaction() {
+        // ~72 KB of text used to trigger a paid summary call at the old
+        // 32k default.
+        let (client, captures) = fixtures::client(false, 0);
+        let source = fixtures::long_chat();
+        let request = fixtures::request(&source);
+        let budget = Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), None).unwrap();
+        let prepared = prepare(&client, &request, &source, budget, None, None).await.unwrap();
+        assert!(!prepared.report.compacted);
+        assert_eq!(prepared.report.pruned, 0);
+        assert!(captures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_kept_recent_history_scales_with_a_large_window() {
+        // Over a 300k window the tail may use a third of the input budget;
+        // it used to stop at 20k tokens whatever the window.
+        let (client, _) = fixtures::client(false, 0);
+        let mut messages = vec![Message::new(Role::System, "active instructions")];
+        for n in 0..40 {
+            messages.push(Message::new(Role::User, format!("task {n} {}", "u".repeat(4000))));
+            messages.push(Message::new(Role::Assistant, "a".repeat(20000)));
+        }
+        messages.push(Message::new(Role::User, "latest user request"));
+        let boundaries = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::User)
+            .map(|(index, _)| (index, index))
+            .collect();
+        let source = ContextInput { messages, boundaries, previous: None };
+        let request = fixtures::request(&source);
+        let budget =
+            Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), Some(300_000)).unwrap();
+        let prepared = prepare(&client, &request, &source, budget, None, None).await.unwrap();
+        assert!(prepared.report.compacted);
+        assert!(prepared.report.input_tokens > 40_000, "kept {}", prepared.report.input_tokens);
+        assert!(prepared.report.input_tokens <= budget.input);
     }
 
     #[tokio::test]
@@ -879,7 +907,7 @@ mod tests {
                 .unwrap();
             let mut counts = Vec::new();
             for messages in [original.clone(), prepared.messages] {
-                let request = CompletionRequest::new(messages, "fixture-model".into(), 0.7);
+                let request = CompletionRequest::new(messages, "fixture-model".into(), None);
                 let (tx, mut rx) = tokio::sync::mpsc::channel(8);
                 client.stream_request(request, tx).await.unwrap();
                 while let Some(event) = rx.recv().await {
@@ -963,10 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_windows_are_labeled_and_overrides_are_provider_scoped() {
+    fn every_model_defaults_to_128k_and_overrides_are_provider_scoped() {
         let mut settings = ContextConfig::default();
-        let unknown = Budget::resolve("custom", "gpt-4o-mini", &settings, None).unwrap();
-        assert!(unknown.assumed);
+        for (provider, model) in [
+            ("custom", "gpt-4o-mini"),
+            ("openai", "gpt-5"),
+            ("anthropic", "claude-sonnet-4-5"),
+            ("gemini", "gemini-2.5-pro"),
+        ] {
+            let default = Budget::resolve(provider, model, &settings, None).unwrap();
+            assert_eq!(default.limit, 128_000, "{provider}/{model}");
+            assert!(default.assumed);
+        }
         settings
             .model_windows
             .insert("custom/gpt-4o-mini".into(), 65000);
@@ -977,7 +1013,7 @@ mod tests {
             Budget::resolve("openai", "gpt-4o-mini", &settings, None)
                 .unwrap()
                 .limit,
-            128000
+            128_000
         );
         settings.model_windows.insert("custom/small".into(), 1000);
         assert!(Budget::resolve("custom", "small", &settings, None).is_err());

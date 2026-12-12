@@ -8,6 +8,7 @@
 //! on how to get reliable copies.
 
 use anyhow::{bail, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -244,7 +245,7 @@ fn try_command_with_deadline(argv: &[String], text: &str, deadline: Instant) -> 
 /// Best-effort: the terminal may ignore it, so callers have to report this
 /// path as unverified.
 fn write_osc52(text: &str, env: &Env) -> Result<()> {
-    let sequence = osc52_sequence(&base64(text.as_bytes()), env);
+    let sequence = osc52_sequence(&STANDARD.encode(text.as_bytes()), env);
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&sequence)?;
     stdout.flush()?;
@@ -265,43 +266,9 @@ fn osc52_sequence(payload: &str, env: &Env) -> Vec<u8> {
     }
 }
 
-/// Minimal standard base64 encoder, so we do not need another dependency.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let n = ((chunk[0] as u32) << 16)
-            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
-            | (*chunk.get(2).unwrap_or(&0) as u32);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_matches_rfc_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foob"), "Zm9vYg==");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-    }
 
     #[test]
     fn osc52_goes_directly_outside_multiplexers() {

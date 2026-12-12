@@ -126,22 +126,26 @@ impl App {
 
     /// `Enter`: dispatch the highlighted slash command, run a typed command,
     /// or send the message to the model.
+    ///
+    /// Only a known command name runs. Text starting with a path such as
+    /// `/usr/bin/foo` is an ordinary message. A mistyped command is reported
+    /// and left in the composer, never cleared. While a response streams,
+    /// only `/quit`, `/help` and a bare `/context` run.
     pub fn submit(&mut self) {
-        if self.overlay.is_some() || self.streaming {
+        if self.overlay.is_some() {
             return;
         }
-        if self.slash_open() {
-            let name = match self.slash_filtered().get(self.slash_selected) {
+        let text = if self.slash_open() {
+            match self.slash_filtered().get(self.slash_selected) {
                 Some(command) => command.name.to_string(),
                 None => return,
-            };
-            self.composer.clear();
-            self.cursor = 0;
-            self.history_nav = None;
-            self.run_command(&name);
+            }
+        } else {
+            self.composer.trim().to_string()
+        };
+        if self.streaming && !matches!(text.as_str(), "/quit" | "/help" | "/context") {
             return;
         }
-        let text = self.composer.trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -149,13 +153,30 @@ impl App {
             self.push_error("message exceeds the 1 MiB composer limit".into());
             return;
         }
+        if text.starts_with('/') {
+            let word = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(':')
+                .to_ascii_lowercase();
+            if SLASH_COMMANDS.iter().any(|command| command.name == word) {
+                self.composer.clear();
+                self.cursor = 0;
+                self.history_nav = None;
+                self.run_command(&text);
+                return;
+            }
+            if !word[1..].contains('/') {
+                self.push_error(format!(
+                    "unknown command: {word} — try /help (your text is still in the composer)"
+                ));
+                return;
+            }
+        }
         self.composer.clear();
         self.cursor = 0;
         self.history_nav = None;
-        if text.starts_with('/') {
-            self.run_command(&text);
-            return;
-        }
         self.prompt_history.push(text.clone());
         self.cells.push(Cell::User(text.clone()));
         let saved = self.sessions.add_message("user", text);
@@ -265,7 +286,7 @@ impl App {
                     // anything else is set exactly as typed.
                     let model = self.lookup_model(&argument);
                     self.config.model = model.clone();
-                    if !self.models.ids.is_empty() && !self.models.ids.iter().any(|id| *id == model)
+                    if !self.models.ids.is_empty() && !self.models.ids.contains(&model)
                     {
                         self.push_notice(format!(
                             "model set to {model} — not in the API's model list"
@@ -320,7 +341,8 @@ impl App {
                 }
             }
             "/quit" => self.should_quit = true,
-            other => self.push_error(format!("unknown command: {other} — try /help")),
+            // `submit` only dispatches names from `SLASH_COMMANDS`.
+            _ => {}
         }
     }
 
@@ -404,7 +426,6 @@ impl App {
         self.rebuild_cells();
         self.report_save(saved);
         self.scroll_from_bottom = 0;
-        self.agent_iterations = 0;
         self.pending_tool_calls.clear();
     }
 }
@@ -619,6 +640,42 @@ mod tests {
         app.submit();
         assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
         assert!(app.sessions.current().messages.is_empty());
+        // The mistyped text is kept so it can be fixed, not retyped.
+        assert_eq!(app.composer, "/nope");
+    }
+
+    #[test]
+    fn a_message_starting_with_a_path_is_sent_not_treated_as_a_command() {
+        let mut app = test_app();
+        app.composer = "/usr/bin/foo is broken".into();
+        app.submit();
+        let messages = &app.sessions.current().messages;
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "/usr/bin/foo is broken");
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn quit_help_and_context_work_while_a_response_streams() {
+        let mut app = test_app();
+        app.streaming = true;
+        app.composer = "/help".into();
+        app.submit();
+        assert_eq!(app.overlay, Some(Overlay::Shortcuts));
+        app.overlay = None;
+
+        // Other commands and messages wait for the stream, text kept.
+        app.composer = "/new".into();
+        app.submit();
+        assert_eq!(app.composer, "/new");
+        app.composer = "next question".into();
+        app.submit();
+        assert_eq!(app.composer, "next question");
+        assert!(app.sessions.current().messages.is_empty());
+
+        app.composer = "/quit".into();
+        app.submit();
+        assert!(app.should_quit);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use super::{bounded_body, check_request_size, publish_usage, ChatBackend, HttpTimeouts};
 use crate::api::error::{classify_failure, error_detail};
-use crate::api::sse::{SseReader, MAX_CONSECUTIVE_SSE_PARSE_FAILURES};
+use crate::api::sse::SseReader;
 use crate::api::types::{
     CompletionRequest, Failure, ReasoningEffort, Role, StreamEvent, TokenUsage, ToolCall,
     MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN,
@@ -108,13 +108,6 @@ impl OpenAICompatibleBackend {
             let body_text = bounded_body(response, self.idle_timeout).await
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_else(|error| format!("reading error response failed: {error}"));
-            // If tools not supported, try to detect and give better error
-            if body_text.to_ascii_lowercase().contains("tool")
-                || body_text.to_ascii_lowercase().contains("function")
-            {
-                // Check if it's a tools-not-supported error - we treat as retryable without tools? For now, classify normally
-                // The client will fallback to other models; but we also want to inform user
-            }
             return Err(classify_failure(status.as_u16(), &body_text));
         }
         let mut stream = response.bytes_stream();
@@ -123,9 +116,7 @@ impl OpenAICompatibleBackend {
         // text or tool-call data within the configured progress window.
         let mut progress_deadline = std::time::Instant::now() + self.idle_timeout;
         let mut emitted = false;
-        let mut in_think = false;
         let mut got_visible_content = false;
-        let mut bad_lines = 0usize;
         let mut usage = None;
         let mut finish_reason = String::new();
         // Accumulate tool calls by index
@@ -179,9 +170,6 @@ impl OpenAICompatibleBackend {
             };
             for data in payloads {
                 if data == "[DONE]" {
-                    if in_think {
-                        let _ = tx.send(StreamEvent::Delta("</think>".into())).await;
-                    }
                     // Commit calls only once the attempt succeeds. A failed
                     // request can then be retried without leaving executable
                     // calls from the previous attempt in the UI's channel.
@@ -192,23 +180,11 @@ impl OpenAICompatibleBackend {
                     }
                     return result;
                 }
-                let value: Value = match serde_json::from_str(&data) {
-                    Ok(value) => {
-                        bad_lines = 0;
-                        value
-                    }
-                    Err(_) => {
-                        // Gateways occasionally emit junk or keep-alive
-                        // lines; a single one must not kill the stream. Only
-                        // a run of consecutive garbage is treated as broken.
-                        bad_lines += 1;
-                        if bad_lines >= MAX_CONSECUTIVE_SSE_PARSE_FAILURES {
-                            return Err(Failure::Fatal(format!(
-                                "the stream sent {bad_lines} unparseable lines in a row (last: {data})"
-                            )));
-                        }
-                        continue;
-                    }
+                // Gateways sometimes send junk or keep-alive lines: skip
+                // them. They are not progress, so a stream of nothing but
+                // junk still ends at the idle timeout.
+                let Ok(value) = serde_json::from_str::<Value>(&data) else {
+                    continue;
                 };
 
                 usage = parse_usage(&value).or(usage);
@@ -228,25 +204,13 @@ impl OpenAICompatibleBackend {
                 // Content / reasoning deltas (content + reasoning_content variants)
                 let (reasoning, content) = extract_delta_text(&value);
                 if !reasoning.is_empty() {
-                    if !in_think {
-                        tx.send(StreamEvent::Delta("<think>".into()))
-                            .await
-                            .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
-                        in_think = true;
-                    }
-                    tx.send(StreamEvent::Delta(reasoning))
+                    tx.send(StreamEvent::Reasoning(reasoning))
                         .await
                         .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
                     emitted = true;
                     progress_deadline = std::time::Instant::now() + self.idle_timeout;
                 }
                 if !content.is_empty() {
-                    if in_think {
-                        tx.send(StreamEvent::Delta("</think>".into()))
-                            .await
-                            .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
-                        in_think = false;
-                    }
                     tx.send(StreamEvent::Delta(content))
                         .await
                         .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
@@ -256,12 +220,6 @@ impl OpenAICompatibleBackend {
                 } else if !got_visible_content {
                     if let Some(text) = value["choices"][0]["message"]["content"].as_str() {
                         if !text.is_empty() {
-                            if in_think {
-                                tx.send(StreamEvent::Delta("</think>".into()))
-                                    .await
-                                    .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
-                                in_think = false;
-                            }
                             tx.send(StreamEvent::Delta(text.into()))
                                 .await
                                 .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
@@ -346,9 +304,6 @@ impl OpenAICompatibleBackend {
             }
         }
 
-        if in_think {
-            let _ = tx.send(StreamEvent::Delta("</think>".into())).await;
-        }
         // A clean connection close without [DONE] is accepted by some
         // gateways; no calls have been published during the attempt.
         check_finish_reason(&finish_reason)?;
@@ -421,11 +376,13 @@ fn request_body(request: &CompletionRequest) -> Result<Value, Failure> {
     let mut body = json!({
         "model": request.model,
         "messages": openai_messages,
-        "temperature": request.temperature,
         "stream": true,
         "stream_options": {"include_usage": true},
         "max_completion_tokens": request.max_output_tokens,
     });
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
     add_reasoning_effort(&mut body, request.reasoning_effort);
 
     // Add tools if present
@@ -605,9 +562,14 @@ mod tests {
             .with_signature("opaque")]),
             Message::tool_result("c1", "kept output"),
         ];
-        let mut request = CompletionRequest::new(messages, "gpt-4o-mini".into(), 0.7);
+        let mut request = CompletionRequest::new(messages, "gpt-4o-mini".into(), None);
         request.max_output_tokens = 2048;
         let body = request_body(&request).unwrap();
+        // Reasoning models reject a non-default temperature: send none
+        // unless the user configured one.
+        assert!(body.get("temperature").is_none());
+        request.temperature = Some(0.25);
+        assert_eq!(request_body(&request).unwrap()["temperature"], 0.25);
         assert_eq!(body["messages"][0]["content"], "active policy");
         assert_eq!(body["messages"][1]["role"], "user");
         assert_eq!(body["messages"][4]["tool_calls"][0]["id"], "c1");

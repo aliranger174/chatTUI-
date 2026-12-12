@@ -13,6 +13,20 @@ pub mod transcript;
 use crate::app::App;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
+use std::sync::OnceLock;
+
+/// <https://no-color.org>: a non-empty `NO_COLOR` turns colours off.
+fn no_color() -> bool {
+    static NO_COLOR: OnceLock<bool> = OnceLock::new();
+    *NO_COLOR.get_or_init(|| std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()))
+}
+
+/// Drop every colour from a drawn frame, keeping bold, dim and the like.
+fn strip_colors(buffer: &mut Buffer) {
+    for cell in &mut buffer.content {
+        cell.set_fg(Color::Reset).set_bg(Color::Reset);
+    }
+}
 
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -78,6 +92,9 @@ pub fn render(frame: &mut Frame, app: &App) {
         // the call) win while open; the prompt is back as soon as they close.
         overlay::approval(frame, area, call, app.approval_page());
     }
+    if no_color() {
+        strip_colors(frame.buffer_mut());
+    }
 }
 
 #[cfg(test)]
@@ -86,6 +103,17 @@ mod tests {
     use crate::config::Config;
     use crate::session::manager::SessionManager;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn strip_colors_removes_colours_but_keeps_text_and_bold() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buffer.set_string(0, 0, "hi", Style::new().fg(Color::Cyan).bg(Color::DarkGray).bold());
+        strip_colors(&mut buffer);
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "h");
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        assert!(cell.modifier.contains(Modifier::BOLD));
+    }
 
     #[test]
     fn renders_full_ui_without_panicking() {
@@ -101,7 +129,7 @@ mod tests {
         for expanded in [false, true] {
             let mut app = App::new(Config::default(), SessionManager::for_tests());
             app.streaming = true;
-            app.response = "<think>saved reasoning".into();
+            app.reasoning = "saved reasoning".into();
             app.show_thinking = expanded;
             app.escape();
             app.rebuild_cells();
@@ -117,7 +145,7 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect();
-                assert!(screen.contains("Thought for 2 words"), "{screen}");
+                assert!(screen.contains("✻ Thought"), "{screen}");
                 assert!(!screen.contains("Thinking"), "{screen}");
                 assert!(!screen.contains("esc to interrupt"), "{screen}");
                 assert_eq!(
@@ -145,14 +173,14 @@ mod tests {
         app.response = "streaming **response**".into();
         terminal.draw(|frame| render(frame, &app)).unwrap();
 
-        // streaming reasoning (<think> …) and a finished, collapsed block
-        app.response = "<think>weighing the options".into();
+        // streaming reasoning and a finished, collapsed block
+        app.response.clear();
+        app.reasoning = "weighing the options".into();
         terminal.draw(|frame| render(frame, &app)).unwrap();
         app.streaming = false;
-        app.response.clear();
-        app.cells.push(crate::app::Cell::Assistant(
-            "<think>because of X</think>Here is the answer.".into(),
-        ));
+        app.reasoning.clear();
+        app.cells.push(crate::app::Cell::Reasoning("because of X".into(), Some(4)));
+        app.cells.push(crate::app::Cell::Assistant("Here is the answer.".into()));
         terminal.draw(|frame| render(frame, &app)).unwrap();
         app.show_thinking = true;
         terminal.draw(|frame| render(frame, &app)).unwrap();

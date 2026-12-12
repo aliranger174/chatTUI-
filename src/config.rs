@@ -2,16 +2,9 @@ use crate::api::client::ApiClient;
 use crate::api::providers::{HttpTimeouts, ProviderKind};
 use crate::api::types::ReasoningEffort;
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde::Deserialize;
 use std::time::Duration;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
-
-static CONFIG_SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+use std::{env, fs, path::PathBuf};
 
 /// A chat provider: an id/name, the wire protocol it speaks, its endpoint,
 /// default model, and the environment variable that may hold its API key.
@@ -93,38 +86,26 @@ pub fn builtin_providers() -> Vec<Provider> {
 
 /// A user-defined OpenAI-compatible provider, declared under
 /// `custom_providers` in `config.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CustomProvider {
     /// Unique id used with `/provider <id>` and the `provider` field. Ids
     /// that shadow a built-in (`openai`, `anthropic`, `gemini`) are ignored.
     pub id: String,
     /// Display name; defaults to the id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub name: Option<String>,
     /// OpenAI-compatible base URL, e.g. `https://api.groq.com/openai/v1`.
     pub base_url: String,
     /// API key; `{ID}_API_KEY` in the environment is the fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub api_key: Option<String>,
     /// Default model. When omitted, chatTUI picks one from the endpoint's
     /// live model list (a `free/` model first).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model: Option<String>,
 }
 
-fn default_temperature() -> f32 {
-    0.7
-}
-
-fn is_default_temperature(val: &f32) -> bool {
-    (*val - 0.7).abs() < f32::EPSILON
-}
-
-fn is_default_reasoning_effort(effort: &ReasoningEffort) -> bool {
-    *effort == ReasoningEffort::Auto
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SandboxConfigFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -143,18 +124,18 @@ pub struct SandboxConfigFile {
     /// "ask-before-write", "ask-before-shell" or "full-auto". When unset,
     /// the mode is derived from the legacy flags: the default true/true
     /// combination allows shell without approval, as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub permission_mode: Option<String>,
     /// Kernel-level isolation for shell commands: "auto" (default — apply
     /// it when the Linux kernel supports it, warn honestly otherwise),
     /// "require" (refuse shell commands when unavailable), or "off"
     /// (never apply; commands run with full user privileges).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub os_isolation: Option<String>,
     /// Extra sensitive file names appended to the built-in policy. An entry
     /// starting with "." matches any file name ending with it; anything
     /// else must equal the file name (case-insensitively).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub extra_sensitive_names: Vec<String>,
 }
 
@@ -216,127 +197,64 @@ impl<'de> Deserialize<'de> for BashTimeout {
     }
 }
 
-impl Serialize for BashTimeout {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{}:{:02}", self.0 / 60, self.0 % 60))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub openai_api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub anthropic_api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub gemini_api_key: Option<String>,
     /// User-defined OpenAI-compatible gateways (Ollama, Groq, OpenRouter, …).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub custom_providers: Vec<CustomProvider>,
     /// The resolved API key of the active provider — runtime state set by
     /// `set_provider`, never read from config.json.
     #[serde(skip)]
     pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub model: String,
-    #[serde(
-        default = "default_temperature",
-        skip_serializing_if = "is_default_temperature"
-    )]
-    pub temperature: f32,
-    #[serde(default, skip_serializing_if = "is_default_reasoning_effort")]
+    /// Sampling temperature; unset leaves the provider's own default, which
+    /// is the only value reasoning models accept.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub provider: String,
     /// How long establishing an API connection may take, in seconds, before
     /// the attempt is abandoned (clamped to at least 1s at use).
-    #[serde(
-        default = "default_connect_timeout_secs",
-        skip_serializing_if = "is_default_connect_timeout_secs"
-    )]
+    #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
     /// Maximum gap without model progress (answer text or tool data), in
     /// seconds. Heartbeat chunks do not reset it. Not a total generation cap.
-    #[serde(
-        default = "default_idle_timeout_secs",
-        skip_serializing_if = "is_default_idle_timeout_secs"
-    )]
+    #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// Top-level M:SS shell timeout; takes precedence over the legacy sandbox setting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub bash_timeout: Option<BashTimeout>,
-    #[serde(default, skip_serializing_if = "is_default_sandbox")]
+    #[serde(default)]
     pub sandbox: SandboxConfigFile,
-    #[serde(default, skip_serializing_if = "is_default_agent")]
-    pub agent: AgentConfigFile,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::context::ContextConfig::is_default"
-    )]
+    #[serde(default)]
     pub context: crate::context::ContextConfig,
     /// Explicit global context-window override in tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub context_window: Option<usize>,
-    /// The file loaded at startup; runtime settings never serialize this path.
+    /// The file loaded at startup.
     #[serde(skip)]
     pub(crate) config_path: Option<PathBuf>,
-}
-
-/// Agent-loop settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentConfigFile {
-    /// Backstop ceiling for agent tool rounds. This is a safety net, not
-    /// the normal stopping rule: the agent keeps working as long as it
-    /// makes progress, and broken loops are stopped much earlier by the
-    /// stagnation and consecutive-failure guards.
-    #[serde(default = "default_agent_max_rounds")]
-    pub max_rounds: u64,
-}
-
-impl Default for AgentConfigFile {
-    fn default() -> Self {
-        Self {
-            max_rounds: default_agent_max_rounds(),
-        }
-    }
-}
-
-fn default_agent_max_rounds() -> u64 {
-    crate::app::DEFAULT_AGENT_MAX_ROUNDS
-}
-
-fn is_default_agent(cfg: &AgentConfigFile) -> bool {
-    cfg.max_rounds == default_agent_max_rounds()
-}
-
-fn is_default_sandbox(cfg: &SandboxConfigFile) -> bool {
-    cfg.enabled
-        && cfg.workspace_root.is_empty()
-        && cfg.auto_approve
-        && cfg.allow_shell
-        && cfg.shell_timeout_secs == default_shell_timeout_secs()
-        && cfg.permission_mode.is_none()
-        && cfg.os_isolation.is_none()
-        && cfg.extra_sensitive_names.is_empty()
 }
 
 fn default_connect_timeout_secs() -> u64 {
     15
 }
 
-fn is_default_connect_timeout_secs(value: &u64) -> bool {
-    *value == default_connect_timeout_secs()
-}
-
 fn default_idle_timeout_secs() -> u64 {
     90
 }
 
-fn is_default_idle_timeout_secs(value: &u64) -> bool {
-    *value == default_idle_timeout_secs()
-}
 
 impl Default for Config {
     fn default() -> Self {
@@ -348,14 +266,13 @@ impl Default for Config {
             api_key: None,
             base_url: String::new(),
             model: String::new(),
-            temperature: 0.7,
+            temperature: None,
             reasoning_effort: ReasoningEffort::Auto,
             provider: String::new(),
             connect_timeout_secs: default_connect_timeout_secs(),
             idle_timeout_secs: default_idle_timeout_secs(),
             bash_timeout: None,
             sandbox: SandboxConfigFile::default(),
-            agent: AgentConfigFile::default(),
             context: crate::context::ContextConfig::default(),
             context_window: None,
             config_path: None,
@@ -393,11 +310,11 @@ impl Config {
     /// Persist only the requested window, preserving file values and unknown keys.
     pub fn set_context_window(&mut self, window: usize) -> Result<PathBuf> {
         crate::context::Budget::resolve(&self.provider, &self.model, &self.context, Some(window))?;
-        let path = self.config_path.clone().unwrap_or_else(|| {
-            crate::paths::app_data_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("config.json")
-        });
+        let path = self
+            .config_path
+            .clone()
+            .or_else(user_config_path)
+            .context("cannot save context_window: no home directory for ~/.chatTUI/config.json")?;
         let mut value: serde_json::Value = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parsing {}", path.display()))?,
@@ -410,39 +327,8 @@ impl Config {
             .insert("context_window".into(), window.into());
         let mut data = serde_json::to_vec_pretty(&value)?;
         data.push(b'\n');
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).context("creating config directory")?;
-        let temporary = path.with_file_name(format!(
-            ".config.json.{}.{}.tmp",
-            std::process::id(),
-            CONFIG_SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .context("creating config snapshot")?;
-        let saved = (|| -> Result<()> {
-            if let Ok(metadata) = fs::metadata(&path) {
-                file.set_permissions(metadata.permissions())?;
-            }
-            file.write_all(&data).context("writing config snapshot")?;
-            file.sync_all().context("syncing config snapshot")?;
-            drop(file);
-            fs::rename(&temporary, &path).context("replacing config snapshot")
-        })();
-        if saved.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        saved.with_context(|| format!("saving {}", path.display()))?;
+        crate::paths::write_atomically(&path, &data)
+            .with_context(|| format!("saving {}", path.display()))?;
         self.context_window = Some(window);
         self.config_path = Some(path.clone());
         Ok(path)
@@ -465,7 +351,7 @@ impl Config {
         let mut seen: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
         for custom in &self.custom_providers {
             let id = custom.id.trim().to_ascii_lowercase();
-            if id.is_empty() || seen.iter().any(|known| *known == id) {
+            if id.is_empty() || seen.contains(&id) {
                 continue;
             }
             seen.push(id.clone());
@@ -586,16 +472,18 @@ impl Config {
         Ok(())
     }
 
+    /// Load `~/.chatTUI/config.json`, the only config location. Without it
+    /// (or without a home directory), defaults and environment variables
+    /// apply. A `config.json` in the working directory is never read.
     pub fn load() -> Result<Self> {
-        let executable_dir = env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(PathBuf::from));
-        let candidates = config_path_candidates(crate::paths::app_data_dir(), executable_dir);
-        for candidate in candidates {
-            let Some(path) = candidate else { continue };
-            if !path.exists() {
-                continue;
-            }
+        match user_config_path() {
+            Some(path) => Self::load_from(path),
+            None => Ok(Self::default()),
+        }
+    }
+
+    fn load_from(path: PathBuf) -> Result<Self> {
+        if path.exists() {
             let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             let mut config: Self = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
@@ -658,15 +546,9 @@ impl Config {
     }
 }
 
-fn config_path_candidates(
-    app_data_dir: Option<PathBuf>,
-    executable_dir: Option<PathBuf>,
-) -> [Option<PathBuf>; 3] {
-    [
-        app_data_dir.map(|dir| dir.join("config.json")),
-        executable_dir.map(|dir| dir.join("config.json")),
-        Some(PathBuf::from("config.json")),
-    ]
+/// `~/.chatTUI/config.json`, or `None` without a home directory.
+fn user_config_path() -> Option<PathBuf> {
+    crate::paths::app_data_dir().map(|dir| dir.join("config.json"))
 }
 
 #[cfg(test)]
@@ -682,19 +564,11 @@ mod tests {
     }
 
     #[test]
-    fn context_window_is_optional_and_round_trips_at_the_top_level() {
+    fn context_window_is_optional_and_parses_at_the_top_level() {
         let legacy: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.context_window, None);
-        assert!(serde_json::to_value(&legacy)
-            .unwrap()
-            .get("context_window")
-            .is_none());
         let configured: Config = serde_json::from_str(r#"{"context_window":65536}"#).unwrap();
         assert_eq!(configured.context_window, Some(65536));
-        assert_eq!(
-            serde_json::to_value(configured).unwrap()["context_window"],
-            65536
-        );
         for invalid in [
             r#"{"context_window":-1}"#,
             r#"{"context_window":1.5}"#,
@@ -728,10 +602,6 @@ mod tests {
         let reloaded: Config = serde_json::from_value(saved).unwrap();
         assert_eq!(reloaded.context_window, Some(65536));
         assert_eq!(config.context_window, Some(65536));
-        assert!(serde_json::to_value(&config)
-            .unwrap()
-            .get("config_path")
-            .is_none());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
@@ -804,18 +674,12 @@ mod tests {
     }
 
     #[test]
-    fn context_windows_round_trip_without_changing_legacy_defaults() {
+    fn context_windows_parse_without_changing_legacy_defaults() {
         let legacy: Config = serde_json::from_str("{}").unwrap();
         assert!(legacy.context.model_windows.is_empty());
-        assert!(serde_json::to_value(&legacy)
-            .unwrap()
-            .get("context")
-            .is_none());
         let configured: Config =
             serde_json::from_str(r#"{"context":{"model_windows":{"local/tiny":32768}}}"#).unwrap();
         assert_eq!(configured.context.model_windows["local/tiny"], 32768);
-        let saved = serde_json::to_value(configured).unwrap();
-        assert_eq!(saved["context"]["model_windows"]["local/tiny"], 32768);
         assert!(serde_json::from_str::<Config>(
             r#"{"context":{"model_windows":{"local/tiny":-1}}}"#
         )
@@ -846,10 +710,6 @@ mod tests {
     fn reasoning_effort_defaults_to_auto_and_parses_supported_values() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.reasoning_effort, crate::api::types::ReasoningEffort::Auto);
-        assert!(serde_json::to_value(&config)
-            .unwrap()
-            .get("reasoning_effort")
-            .is_none());
 
         for (value, expected) in [
             ("auto", crate::api::types::ReasoningEffort::Auto),
@@ -868,19 +728,30 @@ mod tests {
     }
 
     #[test]
-    fn user_config_is_checked_before_executable_and_working_directories() {
-        let candidates = config_path_candidates(
-            Some(PathBuf::from("/home/test/.chatTUI")),
-            Some(PathBuf::from("/opt/chatTUI")),
-        );
-        assert_eq!(
-            candidates,
-            [
-                Some(PathBuf::from("/home/test/.chatTUI/config.json")),
-                Some(PathBuf::from("/opt/chatTUI/config.json")),
-                Some(PathBuf::from("config.json")),
-            ]
-        );
+    fn config_is_read_only_from_the_user_directory() {
+        let path = user_config_path().expect("tests run with a home directory");
+        assert!(path.is_absolute());
+        assert!(path.ends_with(".chatTUI/config.json"));
+    }
+
+    #[test]
+    fn load_from_reads_the_file_and_remembers_its_path() {
+        let (_, root) = context_config_file("load-from");
+        let path = root.join("config.json");
+        fs::write(&path, r#"{"temperature": 0.25}"#).unwrap();
+        let config = Config::load_from(path.clone()).unwrap();
+        assert_eq!(config.temperature, Some(0.25));
+        assert_eq!(config.config_path, Some(path));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_from_a_missing_file_uses_defaults() {
+        let (_, root) = context_config_file("load-missing");
+        let config = Config::load_from(root.join("absent.json")).unwrap();
+        assert_eq!(config.config_path, None);
+        assert_eq!(config.temperature, None);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1032,7 +903,6 @@ mod tests {
         assert_eq!(config.sandbox.permission_mode, None);
         assert_eq!(config.sandbox.os_isolation, None);
         assert!(config.sandbox.extra_sensitive_names.is_empty());
-        assert!(is_default_sandbox(&config.sandbox));
     }
 
     #[test]
@@ -1057,18 +927,12 @@ mod tests {
         assert_eq!(config.sandbox.shell_timeout_secs, 120);
         assert_eq!(config.sandbox.os_isolation.as_deref(), Some("require"));
         assert_eq!(config.sandbox.extra_sensitive_names.len(), 2);
-        assert!(!is_default_sandbox(&config.sandbox));
     }
 
     #[test]
-    fn agent_max_rounds_defaults_and_parses() {
-        let config: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            config.agent.max_rounds,
-            crate::app::DEFAULT_AGENT_MAX_ROUNDS
-        );
-        let config: Config = serde_json::from_str(r#"{"agent": {"max_rounds": 120}}"#).unwrap();
-        assert_eq!(config.agent.max_rounds, 120);
+    fn a_leftover_agent_max_rounds_setting_still_loads() {
+        // The round limit was removed; existing config files keep working.
+        assert!(serde_json::from_str::<Config>(r#"{"agent": {"max_rounds": 120}}"#).is_ok());
     }
 
     #[test]
@@ -1084,8 +948,6 @@ mod tests {
             let json = format!(r#"{{"bash_timeout":"{value}"}}"#);
             let config: Config = serde_json::from_str(&json).unwrap();
             assert_eq!(config.bash_timeout_secs(), expected);
-            let serialized = serde_json::to_value(&config).unwrap();
-            assert_eq!(serialized["bash_timeout"], value);
             let app = crate::app::App::new(
                 config,
                 crate::session::manager::SessionManager::for_tests(),

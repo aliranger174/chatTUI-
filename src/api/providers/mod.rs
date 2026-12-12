@@ -4,8 +4,8 @@
 //! Each backend is a pure protocol adapter: it translates a
 //! [`CompletionRequest`] into its vendor's request schema and parses the
 //! stream back into [`StreamEvent::Delta`]s. Everything protocol-agnostic
-//! (model fallback, retries, family-first ordering) lives in
-//! [`crate::api::client`] on top of this trait.
+//! (same-model retries) lives in [`crate::api::client`] on top of this
+//! trait.
 
 mod anthropic;
 mod gemini;
@@ -131,17 +131,16 @@ impl ProviderKind {
 
 /// A chat provider backend.
 ///
-/// # Fallback contract
+/// # Retry contract
 ///
-/// The orchestrator in [`crate::api::client`] reacts to failures in three
-/// ways: [`Failure::Transient`] retries the *same* model with backoff
-/// (network, timeouts, throttling), [`Failure::Retryable`] switches to
-/// another model, and [`Failure::Fatal`] ends the request. A backend must
-/// therefore return [`Failure::Fatal`] whenever it has emitted answer text:
-/// a retry must not splice a second answer into the first. Tool calls are
-/// executable effects: buffer them *inside the attempt* and send them only
-/// after the attempt has completed successfully. Otherwise a retry/fallback
-/// could execute a stale call from the failed attempt.
+/// The orchestrator in [`crate::api::client`] retries the *same* model on
+/// [`Failure::Transient`] (network, timeouts, throttling) and ends the
+/// request on any other failure. A backend must therefore return
+/// [`Failure::Fatal`] whenever it has emitted answer text: a retry must not
+/// splice a second answer into the first. Tool calls are executable
+/// effects: buffer them *inside the attempt* and send them only after the
+/// attempt has completed successfully. Otherwise a retry could execute a
+/// stale call from the failed attempt.
 ///
 /// [`stream_completion`]: ChatBackend::stream_completion
 pub trait ChatBackend: Send + Sync {
@@ -150,7 +149,7 @@ pub trait ChatBackend: Send + Sync {
 
     /// Stream one completion, sending deltas to `tx`. `Ok(())` means a clean
     /// finish; `Err(Failure)` tells the orchestrator how to classify the
-    /// failure (and thus whether another model may be tried).
+    /// failure (and thus whether the same model may be retried).
     fn stream_completion(
         &self,
         request: &CompletionRequest,

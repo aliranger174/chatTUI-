@@ -30,7 +30,6 @@ pub(super) struct ContextView {
     pub report: ContextReport,
     pub anchor: Option<UsageAnchor>,
     request_anchor: UsageAnchor,
-    actual_model: String,
 }
 
 pub(super) struct ContextUpdate {
@@ -141,10 +140,9 @@ impl App {
         match self.config.set_context_window(window) {
             Ok(path) => {
                 if let Some(view) = &mut self.context_view {
-                    // The override applies to the selected model and its fallbacks.
                     if let Ok(budget) = Budget::resolve(
                         &self.config.provider,
-                        &view.actual_model,
+                        &self.config.model,
                         &self.config.context,
                         Some(window),
                     ) {
@@ -201,7 +199,6 @@ impl App {
                         report: update.report,
                         anchor: None,
                         request_anchor: update.anchor,
-                        actual_model: self.config.model.clone(),
                     });
                     self.context_preparing = false;
                 }
@@ -214,25 +211,6 @@ impl App {
         }
     }
 
-    pub(super) fn record_context_model(&mut self, model: String) {
-        let identity = ContextIdentity::new(self);
-        if let Some(view) = self
-            .context_view
-            .as_mut()
-            .filter(|view| view.identity == identity)
-        {
-            if let Ok(budget) = Budget::resolve(
-                &self.config.provider,
-                &model,
-                &self.config.context,
-                self.config.context_window,
-            ) {
-                view.report.budget = budget;
-            }
-            view.actual_model = model;
-        }
-    }
-
     pub(super) fn record_context_usage(&mut self, usage: TokenUsage) {
         let identity = ContextIdentity::new(self);
         if let Some(view) = self
@@ -241,8 +219,7 @@ impl App {
             .filter(|view| view.identity == identity)
         {
             view.request_anchor.usage = usage;
-            view.anchor =
-                (view.actual_model == view.identity.model).then(|| view.request_anchor.clone());
+            view.anchor = Some(view.request_anchor.clone());
             view.report.input_tokens = usage.prompt_tokens as usize;
             view.report.reported = true;
         }
@@ -323,6 +300,8 @@ mod tests {
                 tool_call_id: m.tool_call_id.clone(),
                 tool_calls: None,
                 is_error: false,
+                reasoning: None,
+                reasoning_secs: None,
             })
             .collect();
         app.rebuild_cells();
@@ -352,7 +331,6 @@ mod tests {
             },
             anchor: Some(request_anchor.clone()),
             request_anchor,
-            actual_model: app.config.model.clone(),
         });
         app.set_composer_text("/context 65536".into());
         app.submit();
@@ -362,41 +340,6 @@ mod tests {
         assert!(app.context_view.as_ref().unwrap().anchor.is_some());
         assert!(!indicator.contains("assumed"));
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn fallback_usage_uses_its_actual_budget_and_does_not_anchor_a_different_model() {
-        let source = fixtures::long_chat();
-        let mut app = app_with_source(&source);
-        let (client, _) = fixtures::client(false, 0);
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(4);
-        let (event_tx, _events) = tokio::sync::mpsc::channel(8);
-        ContextJob {
-            request: fixtures::request(&source),
-            source,
-            budget: fixtures::budget(),
-            anchor: None,
-            focus: Some("".into()),
-            identity: ContextIdentity::new(&app),
-        }
-        .run(client, update_tx, event_tx)
-        .await
-        .unwrap();
-        app.context_updates = Some(update_rx);
-        app.receive_context_updates();
-        app.config
-            .context
-            .model_windows
-            .insert(format!("{}/other-model", app.config.provider), 50000);
-        app.record_context_model("other-model".into());
-        app.record_context_usage(TokenUsage {
-            prompt_tokens: 1234,
-            completion_tokens: 20,
-        });
-        let view = app.context_view.as_ref().unwrap();
-        assert!(view.anchor.is_none());
-        assert_eq!(view.report.budget.limit, 50000);
-        assert!(app.context_indicator().contains("1234 reported/50000"));
     }
 
     #[tokio::test]

@@ -98,17 +98,26 @@ pub fn wrap_styled(
                 break;
             }
             if current.is_empty() {
-                // A single word longer than the line: hard-split it.
-                let mut take: String = word.chars().take(limit).collect();
-                let rest: String = word.chars().skip(limit).collect();
-                let rest_width = cell_width(&rest);
-                take.push_str(&" ".repeat(limit.saturating_sub(word_w.min(limit))));
-                current.push(Span::styled(take, style));
+                // A single word longer than the line: hard-split it by
+                // terminal cells, never inside a grapheme, so wide (CJK)
+                // text stays within the row.
+                let mut split = word.len();
+                let mut taken = 0usize;
+                for (index, grapheme) in word.grapheme_indices(true) {
+                    let grapheme_w = cell_width(grapheme);
+                    if taken + grapheme_w > limit && index > 0 {
+                        split = index;
+                        break;
+                    }
+                    taken += grapheme_w;
+                }
+                let rest = word.split_off(split);
+                current.push(Span::styled(word, style));
                 rows.push(std::mem::take(&mut current));
                 used = 0;
                 first_row = false;
                 word = rest;
-                if rest_width == 0 {
+                if cell_width(&word) == 0 {
                     break;
                 }
             } else {
@@ -254,6 +263,17 @@ mod tests {
             Span::raw(""),
         );
         assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn hard_splits_count_cells_so_wide_text_fits_the_row() {
+        let lines = wrap_styled(vec![Span::raw("漢".repeat(30))], 10, Span::raw(""), Span::raw(""));
+        assert!(lines.len() >= 6);
+        for line in &lines {
+            assert!(line_width(line) <= 10, "{}", line_width(line));
+        }
+        let joined: String = lines.iter().flat_map(|l| l.spans.iter()).map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "漢".repeat(30));
     }
 
     #[test]

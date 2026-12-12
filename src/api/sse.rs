@@ -2,12 +2,6 @@
 //! Gemini all stream their tokens as `data:` lines over SSE, so the
 //! incremental line reader lives here instead of in each backend.
 
-/// How many consecutive unparseable SSE `data:` lines a backend tolerates
-/// before declaring the stream broken. Gateways occasionally emit junk or
-/// keep-alive lines; a single bad line must not kill an otherwise healthy
-/// stream.
-pub(crate) const MAX_CONSECUTIVE_SSE_PARSE_FAILURES: usize = 5;
-
 /// Extract the payload of an SSE `data:` line. Returns `None` for blank
 /// lines, `event:` lines, or anything that isn't valid UTF-8.
 pub(crate) fn sse_data(line: &[u8]) -> Option<&str> {
@@ -18,12 +12,9 @@ pub(crate) fn sse_data(line: &[u8]) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Maximum size of one SSE line and of one network chunk to process in a
-/// single call. Oversize frames fail explicitly instead of growing a buffer
-/// for an attacker-controlled endpoint indefinitely.
+/// Maximum size of one SSE line. An oversize frame fails explicitly instead
+/// of growing the buffer for a misbehaving endpoint indefinitely.
 const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SSE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SSE_EVENTS_PER_CHUNK: usize = 4096;
 
 /// Incremental SSE reader: feed raw bytes as they arrive and drain every
 /// complete `data:` payload they produced.
@@ -37,9 +28,6 @@ impl SseReader {
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, &'static str> {
-        if chunk.len() > MAX_SSE_CHUNK_BYTES {
-            return Err("SSE chunk exceeded the 2 MiB limit");
-        }
         let mut out = Vec::new();
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
             if self.buffer.len().saturating_add(part.len()) > MAX_SSE_LINE_BYTES {
@@ -50,9 +38,6 @@ impl SseReader {
                 let line = std::mem::take(&mut self.buffer);
                 if let Some(data) = sse_data(&line) {
                     out.push(data.to_string());
-                    if out.len() > MAX_SSE_EVENTS_PER_CHUNK {
-                        return Err("too many SSE events in one chunk");
-                    }
                 }
             }
         }

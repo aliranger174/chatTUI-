@@ -80,6 +80,7 @@ impl App {
     }
 
     pub fn open_history(&mut self) {
+        self.delete_armed = None;
         self.overlay = Some(Overlay::History {
             selected: self.sessions.current_index(),
         });
@@ -90,6 +91,7 @@ impl App {
         if len == 0 {
             return;
         }
+        self.delete_armed = None;
         if let Some(Overlay::History { selected }) = &mut self.overlay {
             let next = (*selected as i32 + delta).rem_euclid(len as i32);
             *selected = next as usize;
@@ -128,6 +130,8 @@ impl App {
         self.overlay = None;
     }
 
+    /// `d` in the history card: the first press arms the selected row, a
+    /// second press on the same row deletes it.
     pub fn delete_selected_session(&mut self) {
         let Some(Overlay::History { selected }) = self.overlay else {
             return;
@@ -135,11 +139,14 @@ impl App {
         if self.sessions.len() <= 1 {
             return;
         }
+        if self.delete_armed != Some(selected) {
+            self.delete_armed = Some(selected);
+            return;
+        }
+        self.delete_armed = None;
         let was_current = selected == self.sessions.current_index();
-        if was_current {
-            if !self.stop_paused_round() {
-                return;
-            }
+        if was_current && !self.stop_paused_round() {
+            return;
         }
         let saved = self.sessions.delete_at(selected);
         let len = self.sessions.len();
@@ -217,7 +224,7 @@ impl App {
             // result belongs to this call, not the last result with its id.
             let result = self.cells[position + 1..].iter()
                 .take_while(|next| match next {
-                    Cell::User(_) | Cell::Assistant(_) => false,
+                    Cell::User(_) | Cell::Assistant(_) | Cell::Reasoning(..) => false,
                     Cell::ToolCall { id: next_id, .. } if next_id == id => false,
                     _ => true,
                 })
@@ -589,5 +596,21 @@ mod tests {
         } else {
             panic!("history overlay should be open");
         }
+    }
+
+    #[test]
+    fn deleting_a_conversation_needs_a_second_d_on_the_same_row() {
+        let mut app = test_app();
+        app.sessions.new_session().unwrap();
+        app.open_history();
+        app.delete_selected_session();
+        assert_eq!(app.sessions.len(), 2, "one press only arms the delete");
+        // Moving away disarms it.
+        app.move_history_selection(1);
+        app.move_history_selection(-1);
+        app.delete_selected_session();
+        assert_eq!(app.sessions.len(), 2);
+        app.delete_selected_session();
+        assert_eq!(app.sessions.len(), 1);
     }
 }

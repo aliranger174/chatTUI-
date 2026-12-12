@@ -56,16 +56,15 @@ pub const AGENT_STAGNATION_LIMIT: usize = 3;
 /// Consecutive rounds in which every tool result is an error before the
 /// agent is stopped — the "nothing is working anymore" guard.
 pub const AGENT_CONSECUTIVE_FAILURE_LIMIT: usize = 4;
-/// Backstop ceiling for agent tool rounds when config.json does not set
-/// one. This is insurance, not policy: healthy runs keep going as long as
-/// they make progress and are stopped by the guards above when they don't.
-pub const DEFAULT_AGENT_MAX_ROUNDS: u64 = 50;
 
 /// A rendered entry of the conversation transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
     User(String),
     Assistant(String),
+    /// The reasoning shown before an assistant answer, and how many seconds
+    /// it took when that was measured.
+    Reasoning(String, Option<u64>),
     Error(String),
     Notice(String),
     ToolCall {
@@ -129,6 +128,12 @@ pub struct App {
     pub sessions: SessionManager,
     pub cells: Vec<Cell>,
     pub response: String,
+    /// Reasoning streamed so far for the in-flight answer.
+    pub reasoning: String,
+    /// When the in-flight reasoning started, and its length in seconds once
+    /// the answer began.
+    pub reasoning_started: Option<Instant>,
+    pub reasoning_secs: Option<u64>,
     pub streaming: bool,
     pub context_preparing: bool,
     context_updates: Option<Receiver<context::ContextUpdate>>,
@@ -153,15 +158,15 @@ pub struct App {
     pub scroll_from_bottom: u16,
     pub overlay: Option<Overlay>,
     pub slash_selected: usize,
-    /// Keep finished `<think>` reasoning blocks expanded in the transcript.
+    /// Keep finished reasoning blocks expanded in the transcript.
     pub show_thinking: bool,
     pub quit_primed_at: Option<Instant>,
+    /// History row armed by a first `d`; a second `d` on it deletes.
+    pub delete_armed: Option<usize>,
     pub should_quit: bool,
     // Agent / Sandbox state
     pub sandbox: Sandbox,
     pub pending_tool_calls: Vec<ToolCall>,
-    /// Tool rounds completed in the current agent run (display + ceiling).
-    pub agent_iterations: usize,
     pub agent_mode: bool,
     /// `/approve`: `false` = auto (no extra prompts; configured `ask-*`
     /// modes still ask), `true` = manual (the agent pauses for the user's OK
@@ -169,8 +174,6 @@ pub struct App {
     pub manual_approval: bool,
     /// The tool round parked on an approval prompt, if any.
     tool_round: Option<ToolRound>,
-    /// Configured backstop ceiling for tool rounds (`agent.max_rounds`).
-    pub agent_max_rounds: usize,
     /// Fingerprint (sorted name+arguments) of the previous tool round —
     /// lets the stagnation guard recognize the same round coming back.
     pub agent_last_round_key: Option<String>,
@@ -251,14 +254,14 @@ impl App {
             }
         }
 
-        // Bind before the struct literal: the `config` shorthand moves the
-        // value, so later initializers may not read it.
-        let agent_max_rounds = config.agent.max_rounds.max(1).min(10_000) as usize;
         let mut app = Self {
             config,
             sessions,
             cells: Vec::new(),
             response: String::new(),
+            reasoning: String::new(),
+            reasoning_started: None,
+            reasoning_secs: None,
             streaming: false,
             context_preparing: false,
             context_updates: None,
@@ -278,14 +281,13 @@ impl App {
             slash_selected: 0,
             show_thinking: false,
             quit_primed_at: None,
+            delete_armed: None,
             should_quit: false,
             sandbox,
             pending_tool_calls: Vec::new(),
-            agent_iterations: 0,
             agent_mode: true, // Agent mode enabled by default when sandbox enabled
             manual_approval: false,
             tool_round: None,
-            agent_max_rounds,
             agent_last_round_key: None,
             agent_repeat_failures: 0,
             agent_consecutive_failures: 0,
@@ -320,6 +322,9 @@ impl App {
         for message in self.sessions.current().messages.iter() {
             match message.role.as_str() {
                 "assistant" => {
+                    if let Some(reasoning) = &message.reasoning {
+                        self.cells.push(Cell::Reasoning(reasoning.clone(), message.reasoning_secs));
+                    }
                     if let Some(tool_calls) = &message.tool_calls {
                         // Show tool calls as cells
                         for tc in tool_calls {
@@ -332,7 +337,7 @@ impl App {
                         if !message.content.is_empty() {
                             self.cells.push(Cell::Assistant(message.content.clone()));
                         }
-                    } else {
+                    } else if !message.content.is_empty() || message.reasoning.is_none() {
                         self.cells.push(Cell::Assistant(message.content.clone()));
                     }
                 }
@@ -415,11 +420,10 @@ impl App {
         self.finish_partial();
     }
 
-    /// Reset the per-run agent health tracking (round count, stagnation
-    /// fingerprint, failure streaks). Called whenever an agent run ends —
+    /// Reset the per-run agent health tracking (stagnation fingerprint,
+    /// failure streaks). Called whenever an agent run ends —
     /// finished normally, stopped by a guard, or interrupted.
     pub(crate) fn reset_agent_health(&mut self) {
-        self.agent_iterations = 0;
         self.agent_last_round_key = None;
         self.agent_repeat_failures = 0;
         self.agent_consecutive_failures = 0;
@@ -430,14 +434,79 @@ impl App {
         self.show_thinking = !self.show_thinking;
     }
 
-    /// True while the model is streaming tokens inside a `<think>` block.
-    pub fn is_thinking(&self) -> bool {
-        self.streaming && crate::ui::thinking::is_thinking(&self.response)
+    /// The in-flight reasoning and answer: reasoning streamed as its own
+    /// field, plus any a local model wrote inline at the start of its answer.
+    pub fn live_output(&self) -> (String, &str) {
+        let (inline, answer) = crate::api::types::split_inline_reasoning(&self.response);
+        let streamed = self.reasoning.trim();
+        let reasoning = match (streamed.is_empty(), inline.is_empty()) {
+            (true, _) => inline,
+            (false, true) => streamed.to_string(),
+            (false, false) => format!("{streamed}\n\n{inline}"),
+        };
+        (reasoning, answer)
     }
 
-    /// The reasoning line currently being written, for the status row.
-    pub fn current_thought(&self) -> Option<String> {
-        crate::ui::thinking::latest_thought(&self.response)
+    /// True while reasoning streams and no answer text has arrived yet.
+    pub fn is_thinking(&self) -> bool {
+        if !self.streaming {
+            return false;
+        }
+        let (reasoning, answer) = self.live_output();
+        !reasoning.is_empty() && answer.trim().is_empty()
+    }
+
+    /// Start the reasoning clock at the first reasoning token and stop it
+    /// when the answer begins, for the "Thought for N seconds" summary.
+    pub(crate) fn track_reasoning_time(&mut self) {
+        if self.reasoning_secs.is_some() {
+            return;
+        }
+        let (has_reasoning, has_answer) = {
+            let (reasoning, answer) = self.live_output();
+            (!reasoning.is_empty(), !answer.trim().is_empty())
+        };
+        if !has_reasoning {
+            return;
+        }
+        let started = *self.reasoning_started.get_or_insert_with(Instant::now);
+        if has_answer {
+            self.reasoning_secs = Some(started.elapsed().as_secs());
+        }
+    }
+
+    /// Take the in-flight reasoning, its duration and the answer, emptying
+    /// the buffers. A reasoning-only turn is timed up to now.
+    pub(crate) fn take_output(&mut self) -> (Option<String>, Option<u64>, String) {
+        let (reasoning, answer) = self.live_output();
+        let answer = answer.to_string();
+        let secs = self
+            .reasoning_secs
+            .take()
+            .or_else(|| self.reasoning_started.map(|at| at.elapsed().as_secs()));
+        self.reasoning_started = None;
+        self.response.clear();
+        self.reasoning.clear();
+        if reasoning.is_empty() {
+            (None, None, answer)
+        } else {
+            (Some(reasoning), secs, answer)
+        }
+    }
+
+    /// Transcript cells for one assistant turn: its reasoning, then its text.
+    pub(crate) fn push_assistant_cells(
+        &mut self,
+        reasoning: Option<&str>,
+        secs: Option<u64>,
+        answer: &str,
+    ) {
+        if let Some(reasoning) = reasoning {
+            self.cells.push(Cell::Reasoning(reasoning.to_string(), secs));
+        }
+        if !answer.is_empty() {
+            self.cells.push(Cell::Assistant(answer.to_string()));
+        }
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -455,6 +524,18 @@ impl App {
         }
     }
 
+    /// Whether the screen can change without input (spinners, countdowns,
+    /// background work landing), so the loop must keep redrawing.
+    pub fn is_animating(&self) -> bool {
+        self.streaming
+            || self.context_preparing
+            || self.tool_round.is_some()
+            || self.models_rx.is_some()
+            || self.clipboard_task.is_some()
+            || self.retry_state.is_some()
+            || self.quit_primed()
+    }
+
     pub fn quit_primed(&self) -> bool {
         self.quit_primed_at
             .is_some_and(|at| at.elapsed() < QUIT_PRIME_WINDOW)
@@ -464,17 +545,13 @@ impl App {
 
     /// Commit an in-flight assistant response (used on completion and interrupt).
     pub(crate) fn finish_partial(&mut self) {
-        if !self.response.is_empty() {
-            let mut text = std::mem::take(&mut self.response);
-            // An interrupted stream can leave a dangling `<think>`; close it so
-            // the transcript shows a finished (collapsible) reasoning block.
-            if crate::ui::thinking::is_thinking(&text) {
-                text.push_str(crate::ui::thinking::CLOSE_TAG);
-            }
-            self.cells.push(Cell::Assistant(text.clone()));
-            let saved = self.sessions.add_message("assistant", text);
-            self.report_save(saved);
+        let (reasoning, secs, answer) = self.take_output();
+        if reasoning.is_none() && answer.is_empty() {
+            return;
         }
+        self.push_assistant_cells(reasoning.as_deref(), secs, &answer);
+        let saved = self.sessions.add_assistant(answer, reasoning, secs);
+        self.report_save(saved);
     }
 
     pub(crate) fn report_save(&mut self, result: Result<()>) -> bool {
@@ -535,6 +612,23 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(round) = &self.tool_round {
+            round.cancel.store(true, Ordering::SeqCst);
+            if let Some(task) = &round.in_flight {
+                task.abort();
+            }
+        }
+        if let Some(task) = &self.stream_task {
+            task.abort();
+        }
+        if let Some(task) = &self.clipboard_task {
+            task.abort();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,42 +655,44 @@ mod tests {
 
     #[test]
     fn escape_preserves_reasoning_and_partial_answers() {
-        for (response, expected) in [
-            (
-                "<think>unfinished reasoning",
-                "<think>unfinished reasoning</think>",
-            ),
-            (
-                "<think>finished reasoning</think>",
-                "<think>finished reasoning</think>",
-            ),
-            (
-                "<think>finished reasoning</think>Partial answer",
-                "<think>finished reasoning</think>Partial answer",
-            ),
-            ("Partial answer", "Partial answer"),
+        for (streamed, response, reasoning, answer) in [
+            ("", "<think>unfinished reasoning", Some("unfinished reasoning"), ""),
+            ("", "<think>finished reasoning</think>", Some("finished reasoning"), ""),
+            ("", "<think>finished reasoning</think>Partial answer", Some("finished reasoning"), "Partial answer"),
+            ("", "Partial answer", None, "Partial answer"),
+            ("streamed reasoning", "Partial answer", Some("streamed reasoning"), "Partial answer"),
         ] {
             let mut app = test_app();
             app.streaming = true;
             app.stream_started = Some(Instant::now());
+            app.reasoning = streamed.into();
             app.response = response.into();
 
             app.escape();
 
+            let mut expected = Vec::new();
+            if let Some(reasoning) = reasoning {
+                expected.push(Cell::Reasoning(reasoning.into(), None));
+            }
+            if !answer.is_empty() {
+                expected.push(Cell::Assistant(answer.into()));
+            }
             assert!(!app.streaming);
             assert!(!app.is_thinking());
             assert!(app.stream_started.is_none());
-            assert!(app.response.is_empty());
-            assert_eq!(app.cells, vec![Cell::Assistant(expected.into())]);
-            assert_eq!(app.sessions.current().messages.len(), 1);
-            assert_eq!(app.sessions.current().messages[0].role, "assistant");
-            assert_eq!(app.sessions.current().messages[0].content, expected);
+            assert!(app.response.is_empty() && app.reasoning.is_empty());
+            assert_eq!(app.cells, expected);
+            let messages = &app.sessions.current().messages;
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, "assistant");
+            assert_eq!(messages[0].content, answer);
+            assert_eq!(messages[0].reasoning.as_deref(), reasoning);
 
             app.interrupt();
-            assert_eq!(app.cells.len(), 1);
+            assert_eq!(app.cells.len(), expected.len());
             assert_eq!(app.sessions.current().messages.len(), 1);
             app.rebuild_cells();
-            assert_eq!(app.cells, vec![Cell::Assistant(expected.into())]);
+            assert_eq!(app.cells, expected);
         }
     }
 
@@ -618,7 +714,7 @@ mod tests {
         app.streaming = true;
         app.stream_started = Some(Instant::now());
         app.tokens = Some(rx);
-        tx.try_send(StreamEvent::Delta("<think>saved reasoning".into()))
+        tx.try_send(StreamEvent::Reasoning("saved reasoning".into()))
             .unwrap();
         app.receive_token().await;
         assert!(app.is_thinking());
@@ -629,7 +725,7 @@ mod tests {
             let _ = stopped_tx.send(());
         }));
         tokio::task::yield_now().await;
-        tx.try_send(StreamEvent::Delta("late reasoning".into()))
+        tx.try_send(StreamEvent::Reasoning("late reasoning".into()))
             .unwrap();
         app.retry_state = Some(RetryView {
             started: Instant::now(),
@@ -655,10 +751,10 @@ mod tests {
         assert!(app.retry_state.is_none());
         assert!(app.pending_tool_calls.is_empty());
         assert!(app.truncated_tool_calls.is_empty());
-        assert_eq!(
-            app.cells,
-            vec![Cell::Assistant("<think>saved reasoning</think>".into())]
-        );
+        assert!(matches!(
+            app.cells.as_slice(),
+            [Cell::Reasoning(text, Some(_))] if text == "saved reasoning"
+        ));
 
         let (next_tx, next_rx) = tokio::sync::mpsc::channel(1);
         next_tx
@@ -680,21 +776,15 @@ mod tests {
         app.prime_quit();
         assert!(app.should_quit);
     }
-}
 
-impl Drop for App {
-    fn drop(&mut self) {
-        if let Some(round) = &self.tool_round {
-            round.cancel.store(true, Ordering::SeqCst);
-            if let Some(task) = &round.in_flight {
-                task.abort();
-            }
-        }
-        if let Some(task) = &self.stream_task {
-            task.abort();
-        }
-        if let Some(task) = &self.clipboard_task {
-            task.abort();
-        }
+    #[test]
+    fn an_idle_app_needs_no_redraws_but_a_running_request_does() {
+        let mut app = test_app();
+        assert!(!app.is_animating());
+        app.streaming = true;
+        assert!(app.is_animating());
+        app.streaming = false;
+        app.prime_quit();
+        assert!(app.is_animating(), "the quit hint must be drawn and later cleared");
     }
 }

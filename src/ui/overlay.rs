@@ -29,10 +29,10 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
         ("ctrl+t", "inspect tool activity"),
         ("ctrl+g", "copy code blocks"),
         ("ctrl+r", "show / hide model reasoning"),
-        ("pgup / pgdn", "scroll transcript"),
+        ("pgup / pgdn / wheel", "scroll transcript"),
         ("up / down", "prompt history"),
         ("← / →", "move cursor · ctrl jumps words"),
-        ("shift+enter", "newline in composer"),
+        ("alt+enter", "newline in composer"),
         ("ctrl+c ×2", "quit"),
     ];
     let key_w = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
@@ -106,7 +106,7 @@ fn approval_lines(
     page: usize,
 ) -> Vec<Line<'static>> {
     let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
-    let text = |key: &str| args[key].as_str().unwrap_or("?").to_string();
+    let text = |key: &str| reveal_hidden(args[key].as_str().unwrap_or("?"));
     let count = |key: &str| args[key].as_str().map(|s| s.lines().count()).unwrap_or(0);
     let header_style = Style::new().fg(Color::Yellow).bold();
     let header = |title: String| Line::from(Span::styled(format!("🔧 {title}"), header_style));
@@ -119,7 +119,7 @@ fn approval_lines(
                 else {
                     return vec![header("Invalid web request".into())];
                 };
-                (request.action(), request.argument().to_string(), "→ ")
+                (request.action(), reveal_hidden(request.argument()), "→ ")
             };
             // Wrap row by row: the wrapper itself would flatten line breaks.
             let mut rows: Vec<Line<'static>> = Vec::new();
@@ -231,13 +231,15 @@ fn tool_detail(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
 
 fn history(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     let sessions = app.sessions.sessions();
+    let hint = if app.delete_armed == Some(selected) {
+        "   press d again to delete · ↑↓ to cancel"
+    } else {
+        "   ↑↓ select · enter open · d delete · esc close"
+    };
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Conversation history", Style::new().bold()),
-            Span::styled(
-                "   ↑↓ select · enter open · d delete · esc close",
-                theme::dim(),
-            ),
+            Span::styled(hint, theme::dim()),
         ]),
         Line::from(""),
     ];
@@ -258,7 +260,7 @@ fn history(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
         let line = if is_selected {
             Line::from(vec![
                 Span::styled(label, Style::new().bold().bg(theme::SELECT_BG)),
-                Span::styled(meta, theme::dim().bg(theme::SELECT_BG)),
+                Span::styled(meta, Style::new().bg(theme::SELECT_BG)),
             ])
         } else {
             Line::from(vec![Span::raw(label), Span::styled(meta, theme::dim())])
@@ -362,7 +364,7 @@ fn models(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
         let line = if is_selected {
             Line::from(vec![
                 Span::styled(label, Style::new().bold().bg(theme::SELECT_BG)),
-                Span::styled(meta, theme::dim().bg(theme::SELECT_BG)),
+                Span::styled(meta, Style::new().bg(theme::SELECT_BG)),
             ])
         } else {
             Line::from(vec![Span::raw(label), Span::styled(meta, theme::dim())])
@@ -413,7 +415,7 @@ fn providers(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
         let line = if is_selected {
             Line::from(vec![
                 Span::styled(label, Style::new().bold().bg(theme::SELECT_BG)),
-                Span::styled(meta, theme::dim().bg(theme::SELECT_BG)),
+                Span::styled(meta, Style::new().bg(theme::SELECT_BG)),
             ])
         } else {
             Line::from(vec![Span::raw(label), Span::styled(meta, theme::dim())])
@@ -446,7 +448,7 @@ fn effort(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
         let line = if is_selected {
             Line::from(vec![
                 Span::styled(label, Style::new().bold().bg(theme::SELECT_BG)),
-                Span::styled(meta, theme::dim().bg(theme::SELECT_BG)),
+                Span::styled(meta, Style::new().bg(theme::SELECT_BG)),
             ])
         } else {
             Line::from(vec![Span::raw(label), Span::styled(meta, theme::dim())])
@@ -486,6 +488,32 @@ fn preview_text(code: &str) -> String {
         }
         out.push_str(shown);
         used += width;
+    }
+    out
+}
+
+/// Make characters that are invisible or reorder text visible as `\u{…}`,
+/// so the approval card shows what will actually run. Tabs become `\t`.
+/// ZWNJ and ZWJ stay: Persian, Arabic and emoji text needs them, and they
+/// cannot reorder or hide other characters.
+fn reveal_hidden(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let hidden = matches!(
+            ch,
+            '\u{200B}' | '\u{200E}' | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+        );
+        match ch {
+            '\t' => out.push_str("\\t"),
+            _ if hidden => out.push_str(&format!("\\u{{{:X}}}", ch as u32)),
+            _ => out.push(ch),
+        }
     }
     out
 }
@@ -584,8 +612,10 @@ mod tests {
 
     #[test]
     fn effort_card_shows_all_choices_and_the_active_level() {
-        let mut config = Config::default();
-        config.reasoning_effort = crate::api::types::ReasoningEffort::High;
+        let config = Config {
+            reasoning_effort: crate::api::types::ReasoningEffort::High,
+            ..Default::default()
+        };
         let mut app = App::new(config, SessionManager::for_tests());
         app.overlay = Some(Overlay::Effort { selected: 4 });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -727,6 +757,24 @@ mod tests {
             let mut tiny = Terminal::new(TestBackend::new(width, height)).unwrap();
             draw(&mut tiny, &ToolCall::new("c1", "bash", long.clone()));
         }
+    }
+
+    #[test]
+    fn the_approval_card_reveals_characters_that_hide_or_reorder_text() {
+        // A right-to-left override can make a command display as something else.
+        assert_eq!(reveal_hidden("echo\u{202E}cte"), "echo\\u{202E}cte");
+        assert_eq!(reveal_hidden("a\u{200B}b\u{E0041}"), "a\\u{200B}b\\u{E0041}");
+        assert_eq!(reveal_hidden("a\tb"), "a\\tb");
+        // Persian with ZWNJ and plain text are unchanged.
+        assert_eq!(reveal_hidden("می‌شود ls -la"), "می‌شود ls -la");
+        let lines = approval_lines(
+            &ToolCall::new("c1", "bash", r#"{"command":"ls\u202e"}"#),
+            60,
+            10,
+            0,
+        );
+        let shown: String = lines.iter().flat_map(|l| l.spans.iter()).map(|s| s.content.as_ref()).collect();
+        assert!(shown.contains("\\u{202E}"), "{shown}");
     }
 
     #[test]

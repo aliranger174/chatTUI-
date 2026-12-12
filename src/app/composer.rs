@@ -198,7 +198,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::{App, MAX_COMPOSER_BYTES};
+    use crate::app::App;
     use crate::config::Config;
     use crate::session::manager::SessionManager;
 

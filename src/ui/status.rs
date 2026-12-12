@@ -35,11 +35,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
     let glyph = SPINNER[(app.elapsed_ms() / 120) as usize % SPINNER.len()];
 
-    let working_text = if app.agent_iterations > 0 {
-        // Rounds completed so far — progress information, not a finish line:
-        // healthy runs keep going until the health guards say otherwise.
-        format!("Agent working (round {})", app.agent_iterations)
-    } else if app.agent_mode && app.config.sandbox.enabled {
+    let working_text = if app.agent_mode && app.config.sandbox.enabled {
         "Working (agent)".to_string()
     } else {
         "Working".to_string()
@@ -79,8 +75,8 @@ fn render_approval(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// The `✻ Thinking… (12s • esc to interrupt)` row, with a shimmering label and
-/// a dim preview of the thought currently being written.
+/// The `✻ Thinking… (12s • esc to interrupt)` row, with a shimmering label.
+/// The reasoning itself is not echoed here; it lives in the transcript.
 fn render_thinking(frame: &mut Frame, area: Rect, app: &App) {
     let tick = app.elapsed_ms();
     let mut spans = vec![Span::styled(
@@ -98,18 +94,6 @@ fn render_thinking(frame: &mut Frame, area: Rect, app: &App) {
     ));
     spans.push(Span::raw("esc"));
     spans.push(Span::styled(" to interrupt)", theme::dim()));
-
-    let used = theme::spans_width(&spans);
-    if let Some(thought) = app.current_thought() {
-        let room = (area.width as usize).saturating_sub(used + 4);
-        if room > 8 {
-            spans.push(Span::styled("  ", theme::dim()));
-            spans.push(Span::styled(
-                theme::clamp_text(&thought, room),
-                Style::new().fg(theme::DIM).italic(),
-            ));
-        }
-    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -151,4 +135,26 @@ fn render_retry(frame: &mut Frame, area: Rect, app: &App, retry: &RetryView) {
     spans.push(Span::raw("esc"));
     spans.push(Span::styled(" to interrupt)", theme::dim()));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::session::manager::SessionManager;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_thinking_row_ends_at_esc_to_interrupt() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.streaming = true;
+        app.reasoning = "first idea\nweighing the second option".into();
+        assert!(app.is_thinking());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 1)).unwrap();
+        terminal.draw(|frame| render(frame, frame.area(), &app)).unwrap();
+        let row: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(row.contains("esc to interrupt)"), "{row}");
+        assert!(!row.contains("weighing"), "{row}");
+        assert_eq!(row.trim_end().split("to interrupt)").nth(1), Some(""), "{row}");
+    }
 }

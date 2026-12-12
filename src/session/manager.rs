@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -19,9 +18,9 @@ pub struct ToolCallRecord {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// Gemini's opaque `thoughtSignature` for this call — must be echoed
-    /// back verbatim on replay. Absent for other providers and for
-    /// sessions recorded before signatures were preserved.
+    /// Provider data that must be echoed back verbatim on replay: Gemini's
+    /// `thoughtSignature`, or Anthropic's thinking blocks before this call.
+    /// Absent otherwise and for sessions recorded before it was preserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -37,6 +36,12 @@ pub struct Message {
     /// The original failure status of a tool result, including after reload.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// Reasoning the model showed before this answer. Never sent back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// How long the model reasoned, in seconds, when it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +83,10 @@ impl SessionManager {
                 anyhow::bail!("conversation history exceeds 64 MiB — preserve or archive sessions.json before continuing");
             }
             match serde_json::from_slice(&bytes) {
-                Ok(store) => manager.store = store,
+                Ok(store) => {
+                    manager.store = store;
+                    manager.split_saved_reasoning();
+                }
                 Err(error) => {
                     // Hard-linking a unique name never replaces an earlier
                     // quarantine. If this or the unlink fails, keep the
@@ -107,29 +115,13 @@ impl SessionManager {
     }
 
     pub fn save(&self) -> Result<()> {
-        let parent = self.path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).context("creating history directory")?;
-        let data = serde_json::to_vec_pretty(&self.store)?;
+        // Compact, not pretty: the whole store is rewritten on every change,
+        // and indentation only makes it larger and slower to write.
+        let data = serde_json::to_vec(&self.store)?;
         if data.len() > MAX_HISTORY_BYTES {
             anyhow::bail!("conversation history exceeds the 64 MiB save limit");
         }
-        let (tmp, mut file) = create_unique_temp(&self.path)?;
-        // Remove an incomplete temp file on every error path; the original
-        // store remains untouched until the completed snapshot is renamed.
-        let mut guard = TempFile(tmp.clone());
-        if let Ok(metadata) = fs::metadata(&self.path) {
-            file.set_permissions(metadata.permissions())?;
-        }
-        file.write_all(&data).context("writing history snapshot")?;
-        file.sync_all().context("syncing history snapshot")?;
-        drop(file);
-        fs::rename(&tmp, &self.path).context("replacing history snapshot")?;
-        guard.0.clear();
-        #[cfg(unix)]
-        fs::File::open(parent)?.sync_all().context("syncing history directory")?;
-        Ok(())
+        crate::paths::write_atomically(&self.path, &data).context("saving history")
     }
 
     pub fn current(&self) -> &Session {
@@ -151,7 +143,8 @@ impl SessionManager {
     }
 
     pub fn select(&mut self, index: usize) -> Result<()> {
-        if index < self.store.sessions.len() {
+        // Re-selecting the open conversation changes nothing to save.
+        if index < self.store.sessions.len() && index != self.store.current {
             self.store.current = index;
             self.save()?;
         }
@@ -195,6 +188,8 @@ impl SessionManager {
             tool_call_id: None,
             tool_calls: None,
             is_error: false,
+            reasoning: None,
+            reasoning_secs: None,
         };
         let session = self.current_mut();
         if session.title == "New conversation" && message.role == "user" {
@@ -218,25 +213,67 @@ impl SessionManager {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             is_error,
+            reasoning: None,
+            reasoning_secs: None,
         };
         self.current_mut().messages.push(message);
         self.save()
     }
 
+    /// An assistant answer, with the reasoning shown before it and how many
+    /// seconds that reasoning took.
+    pub fn add_assistant(
+        &mut self,
+        content: String,
+        reasoning: Option<String>,
+        reasoning_secs: Option<u64>,
+    ) -> Result<()> {
+        self.push_assistant(content, reasoning, reasoning_secs, None)
+    }
+
     pub fn add_assistant_with_tools(
         &mut self,
-        content: impl Into<String>,
+        content: String,
+        reasoning: Option<String>,
+        reasoning_secs: Option<u64>,
         tool_calls: Vec<ToolCallRecord>,
     ) -> Result<()> {
-        let message = Message {
+        self.push_assistant(content, reasoning, reasoning_secs, Some(tool_calls))
+    }
+
+    fn push_assistant(
+        &mut self,
+        content: String,
+        reasoning: Option<String>,
+        reasoning_secs: Option<u64>,
+        tool_calls: Option<Vec<ToolCallRecord>>,
+    ) -> Result<()> {
+        self.current_mut().messages.push(Message {
             role: "assistant".into(),
-            content: content.into(),
+            content,
             tool_call_id: None,
-            tool_calls: Some(tool_calls),
+            tool_calls,
             is_error: false,
-        };
-        self.current_mut().messages.push(message);
+            reasoning,
+            reasoning_secs,
+        });
         self.save()
+    }
+
+    /// Histories from before 0.2.18 kept reasoning inside the answer as
+    /// leading `<think>` blocks. Move it to the `reasoning` field on load.
+    fn split_saved_reasoning(&mut self) {
+        for message in self.store.sessions.iter_mut().flat_map(|s| s.messages.iter_mut()) {
+            if message.role != "assistant" || message.reasoning.is_some() {
+                continue;
+            }
+            let (reasoning, answer) = crate::api::types::split_inline_reasoning(&message.content);
+            if !reasoning.is_empty() {
+                let answer = answer.to_string();
+                message.reasoning = Some(reasoning);
+                message.content = answer;
+            }
+        }
     }
 }
 
@@ -244,17 +281,6 @@ fn history_path(app_data_dir: Option<&Path>) -> PathBuf {
     app_data_dir
         .map(|dir| dir.join("sessions.json"))
         .unwrap_or_else(|| PathBuf::from("sessions.json"))
-}
-
-/// An incomplete snapshot must not be mistaken for the real history on restart.
-struct TempFile(PathBuf);
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
 }
 
 fn unique_quarantine_path(path: &Path) -> PathBuf {
@@ -267,29 +293,6 @@ fn unique_quarantine_path(path: &Path) -> PathBuf {
         std::process::id(),
         SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ))
-}
-
-fn create_unique_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
-    for _ in 0..16 {
-        let tmp = path.with_file_name(format!(
-            "sessions.json.{}.{}.tmp",
-            std::process::id(),
-            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("creating history snapshot"),
-        }
-    }
-    anyhow::bail!("could not create a unique history snapshot")
 }
 
 #[cfg(test)]
@@ -305,6 +308,12 @@ impl SessionManager {
         };
         manager.new_session().unwrap();
         manager
+    }
+
+    /// Make every later save fail: a directory now sits at the history path.
+    pub fn break_saves_for_tests(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        std::fs::create_dir_all(&self.path).unwrap();
     }
 }
 
@@ -333,6 +342,26 @@ mod tests {
             serde_json::to_value(&store.sessions[0].messages).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn history_is_saved_compactly_and_reloads() {
+        let mut manager = SessionManager::for_tests();
+        manager.add_message("user", "hello").unwrap();
+        let bytes = std::fs::read(&manager.path).unwrap();
+        assert!(!bytes.contains(&b'\n'), "history should be written without indentation");
+        let store: Store = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(store.sessions[0].messages[0].content, "hello");
+    }
+
+    #[test]
+    fn selecting_the_open_session_does_not_rewrite_history() {
+        let mut manager = SessionManager::for_tests();
+        manager.new_session().unwrap();
+        manager.break_saves_for_tests();
+        // Any save would fail now, so Ok proves nothing was written.
+        assert!(manager.select(manager.current_index()).is_ok());
+        assert!(manager.select(1).is_err());
     }
 
     #[test]
@@ -390,5 +419,30 @@ mod tests {
         };
         let json = serde_json::to_string(&record).unwrap();
         assert!(!json.contains("signature"));
+    }
+
+    #[test]
+    fn old_think_tags_move_to_the_reasoning_field_and_later_tags_stay() {
+        let mut manager = SessionManager::for_tests();
+        manager.add_message("assistant", "<think>old plan</think>The answer").unwrap();
+        manager.add_message("assistant", "Quote: <think>x</think>").unwrap();
+        manager.add_message("user", "<think>typed by the user</think>").unwrap();
+        manager.split_saved_reasoning();
+        let messages = &manager.current().messages;
+        assert_eq!(messages[0].reasoning.as_deref(), Some("old plan"));
+        assert_eq!(messages[0].content, "The answer");
+        assert_eq!(messages[1].reasoning, None);
+        assert_eq!(messages[1].content, "Quote: <think>x</think>");
+        assert_eq!(messages[2].content, "<think>typed by the user</think>");
+    }
+
+    #[test]
+    fn reasoning_is_saved_and_reloads() {
+        let mut manager = SessionManager::for_tests();
+        manager.add_assistant("answer".into(), Some("plan".into()), Some(12)).unwrap();
+        let store: Store = serde_json::from_slice(&std::fs::read(&manager.path).unwrap()).unwrap();
+        assert_eq!(store.sessions[0].messages[0].reasoning.as_deref(), Some("plan"));
+        assert_eq!(store.sessions[0].messages[0].reasoning_secs, Some(12));
+        assert_eq!(store.sessions[0].messages[0].content, "answer");
     }
 }

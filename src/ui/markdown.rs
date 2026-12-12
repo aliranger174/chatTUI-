@@ -1,133 +1,297 @@
-//! A compact markdown renderer for assistant messages: bold headings, `•`
-//! bullets with hanging indents, dim blockquotes and shaded code blocks.
+//! Markdown for assistant messages, parsed with `pulldown-cmark`: bold
+//! headings, `•` bullets and numbered lists with hanging indents, `▌`
+//! blockquotes, inline emphasis and code, link labels, and shaded code boxes.
+//! Line breaks inside a paragraph are kept, as chat models expect.
 
 use crate::ui::theme::{self, wrap_styled};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use ratatui::prelude::*;
 
 pub fn render(src: &str, width: usize) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut in_code = false;
-
-    for raw in src.lines() {
-        let line = raw.trim_end();
-
-        if let Some(info) = line.trim_start().strip_prefix("```") {
-            if in_code {
-                in_code = false;
-                out.push(code_footer(width));
-            } else {
-                in_code = true;
-                out.push(code_header(info, width));
-            }
-            continue;
-        }
-        if in_code {
-            out.extend(code_body(line, width));
-            continue;
-        }
-        if line.trim().is_empty() {
-            out.push(Line::from(""));
-            continue;
-        }
-
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-
-        // Horizontal rule
-        if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '_' || c == '*') {
-            out.push(Line::styled("─".repeat(24.min(width.max(1))), theme::dim()));
-            continue;
-        }
-
-        // Headings (# .. ######)
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let level = rest.chars().take_while(|c| *c == '#').count();
-            if level <= 6 && rest[level..].starts_with(' ') {
-                let text = rest[level..].trim_start();
-                let style = if level <= 2 {
-                    Style::new().bold().underlined()
-                } else {
-                    Style::new().bold()
-                };
-                out.extend(wrap_styled(
-                    inline(text, style),
-                    width,
-                    Span::raw(""),
-                    Span::raw(""),
-                ));
-                continue;
-            }
-        }
-
-        // Blockquote
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            let spans = vec![Span::styled(rest.to_string(), Style::new().dim().italic())];
-            out.extend(wrap_styled(
-                spans,
-                width,
-                Span::styled("▌ ", theme::dim()),
-                Span::styled("  ", theme::dim()),
-            ));
-            continue;
-        }
-
-        // Unordered list
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-            let pad = " ".repeat(indent.min(8));
-            let content = trimmed[2..].trim_start();
-            let spans = inline(content, Style::new());
-            out.extend(wrap_styled(
-                spans,
-                width,
-                Span::raw(format!("{pad}• ")),
-                Span::raw(format!("{}  ", pad)),
-            ));
-            continue;
-        }
-
-        // Ordered list: keep the original marker, indent the wrapped rows.
-        if let Some(marker_end) = ordered_marker_len(trimmed) {
-            let marker = trimmed[..marker_end].to_string();
-            let content = trimmed[marker_end..].trim_start();
-            let spans = inline(content, Style::new());
-            let cont = " ".repeat(indent.min(8) + theme::cell_width(&marker) + 1);
-            out.extend(wrap_styled(
-                spans,
-                width,
-                Span::raw(format!("{}{} ", " ".repeat(indent.min(8)), marker)),
-                Span::raw(cont),
-            ));
-            continue;
-        }
-
-        // Paragraph
-        out.extend(wrap_styled(
-            inline(line, Style::new()),
-            width,
-            Span::raw(""),
-            Span::raw(""),
-        ));
+    let mut renderer = Renderer {
+        width,
+        ..Renderer::default()
+    };
+    for event in Parser::new_ext(src, Options::ENABLE_STRIKETHROUGH) {
+        renderer.event(event);
     }
-    out
+    renderer.flush();
+    renderer.out
 }
 
-/// Top of a code box: `╭─ rust ─────────────── ctrl+g to copy ╮`.
-fn code_header(info: &str, width: usize) -> Line<'static> {
+/// What a `Start` opened, so the matching `End` knows what to close.
+enum Open {
+    Paragraph,
+    Heading,
+    Quote,
+    Code,
+    List,
+    Item,
+    Emphasis,
+    Strong,
+    Strike,
+    Link,
+    Other,
+}
+
+struct ListLevel {
+    /// Next number for an ordered list, `None` for bullets.
+    next: Option<u64>,
+    /// Cell width of this level's marker, the indent of wrapped rows.
+    indent: usize,
+}
+
+#[derive(Default)]
+struct Renderer {
+    width: usize,
+    out: Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    open: Vec<Open>,
+    lists: Vec<ListLevel>,
+    /// The marker of a list item whose first row is not drawn yet.
+    marker: Option<String>,
+    quote: usize,
+    heading: Option<HeadingLevel>,
+    strong: usize,
+    emphasis: usize,
+    strike: usize,
+    link: usize,
+    /// `(language, code)` of the code block being read.
+    code: Option<(String, String)>,
+}
+
+impl Renderer {
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(_) => self.end(),
+            Event::Text(text) => match &mut self.code {
+                Some((_, code)) => code.push_str(&text),
+                None => self.push_text(&text),
+            },
+            Event::Code(code) => {
+                let style = self.style().fg(theme::ACCENT);
+                self.spans.push(Span::styled(code.to_string(), style));
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                for line in html.lines() {
+                    self.push_text(line);
+                    if html.contains('\n') {
+                        self.flush();
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => self.flush(),
+            Event::Rule => {
+                self.flush();
+                self.gap();
+                let rule = "─".repeat(24.min(self.width.max(1)));
+                self.out.push(Line::styled(rule, theme::dim()));
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        let open = match tag {
+            Tag::Paragraph => {
+                self.flush();
+                if self.marker.is_none() {
+                    self.gap();
+                }
+                Open::Paragraph
+            }
+            Tag::Heading { level, .. } => {
+                self.flush();
+                self.gap();
+                self.heading = Some(level);
+                Open::Heading
+            }
+            Tag::BlockQuote(_) => {
+                self.flush();
+                if self.quote == 0 {
+                    self.gap();
+                }
+                self.quote += 1;
+                Open::Quote
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush();
+                self.gap();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_string()
+                    }
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((lang, String::new()));
+                Open::Code
+            }
+            Tag::List(start) => {
+                self.flush();
+                if self.lists.is_empty() {
+                    self.gap();
+                }
+                self.lists.push(ListLevel { next: start, indent: 2 });
+                Open::List
+            }
+            Tag::Item => {
+                self.flush();
+                if let Some(level) = self.lists.last_mut() {
+                    let marker = match &mut level.next {
+                        Some(number) => {
+                            *number += 1;
+                            format!("{}. ", *number - 1)
+                        }
+                        None => "• ".to_string(),
+                    };
+                    level.indent = theme::cell_width(&marker);
+                    self.marker = Some(marker);
+                }
+                Open::Item
+            }
+            Tag::Emphasis => {
+                self.emphasis += 1;
+                Open::Emphasis
+            }
+            Tag::Strong => {
+                self.strong += 1;
+                Open::Strong
+            }
+            Tag::Strikethrough => {
+                self.strike += 1;
+                Open::Strike
+            }
+            Tag::Link { .. } => {
+                self.link += 1;
+                Open::Link
+            }
+            _ => Open::Other,
+        };
+        self.open.push(open);
+    }
+
+    fn end(&mut self) {
+        match self.open.pop() {
+            Some(Open::Paragraph | Open::Item) => self.flush(),
+            Some(Open::Heading) => {
+                self.flush();
+                self.heading = None;
+            }
+            Some(Open::Quote) => {
+                self.flush();
+                self.quote = self.quote.saturating_sub(1);
+            }
+            Some(Open::Code) => {
+                if let Some((lang, code)) = self.code.take() {
+                    self.code_box(&lang, &code);
+                }
+            }
+            Some(Open::List) => {
+                self.flush();
+                self.lists.pop();
+            }
+            Some(Open::Emphasis) => self.emphasis = self.emphasis.saturating_sub(1),
+            Some(Open::Strong) => self.strong = self.strong.saturating_sub(1),
+            Some(Open::Strike) => self.strike = self.strike.saturating_sub(1),
+            Some(Open::Link) => self.link = self.link.saturating_sub(1),
+            Some(Open::Other) | None => {}
+        }
+    }
+
+    fn style(&self) -> Style {
+        let mut style = Style::new();
+        if self.quote > 0 {
+            style = style.dim().italic();
+        }
+        match self.heading {
+            Some(HeadingLevel::H1 | HeadingLevel::H2) => style = style.bold().underlined(),
+            Some(_) => style = style.bold(),
+            None => {}
+        }
+        if self.strong > 0 {
+            style = style.bold();
+        }
+        if self.emphasis > 0 {
+            style = style.italic();
+        }
+        if self.strike > 0 {
+            style = style.crossed_out();
+        }
+        if self.link > 0 {
+            style = style.underlined();
+        }
+        style
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let style = self.style();
+        self.spans.push(Span::styled(text.to_string(), style));
+    }
+
+    /// The prefix of a block's first row and of its wrapped rows.
+    fn prefixes(&self) -> (Span<'static>, Span<'static>) {
+        let mut base = "▌ ".repeat(self.quote);
+        if let Some((_, outer)) = self.lists.split_last() {
+            for level in outer {
+                base.push_str(&" ".repeat(level.indent));
+            }
+        }
+        let indent = self.lists.last().map_or(0, |level| level.indent);
+        let cont = format!("{base}{}", " ".repeat(indent));
+        let first = match &self.marker {
+            Some(marker) => format!("{base}{marker}"),
+            None => cont.clone(),
+        };
+        let style = if self.quote > 0 { theme::dim() } else { Style::new() };
+        (Span::styled(first, style), Span::styled(cont, style))
+    }
+
+    /// Draw the pending inline spans as wrapped rows.
+    fn flush(&mut self) {
+        if self.spans.is_empty() && self.marker.is_none() {
+            return;
+        }
+        let (first, cont) = self.prefixes();
+        let spans = std::mem::take(&mut self.spans);
+        self.out.extend(wrap_styled(spans, self.width, first, cont));
+        self.marker = None;
+    }
+
+    /// One blank line between blocks, never two and never at the top.
+    fn gap(&mut self) {
+        if self.out.last().is_some_and(|line| theme::line_width(line) > 0) {
+            self.out.push(Line::from(""));
+        }
+    }
+
+    fn code_box(&mut self, lang: &str, code: &str) {
+        self.out.push(code_header(lang, self.width));
+        let code = code.strip_suffix('\n').unwrap_or(code);
+        for line in code.split('\n') {
+            self.out.extend(code_body(line, self.width));
+        }
+        self.out.push(code_footer(self.width));
+    }
+}
+
+/// Top of a code box: `╭─ rust ─────────────── ctrl+g to copy ╮`, exactly
+/// `width` cells wide like the body rows and the footer.
+fn code_header(lang: &str, width: usize) -> Line<'static> {
     let inner = width.saturating_sub(2);
-    let label = info.trim().split_whitespace().next().unwrap_or("");
-    let label = if label.is_empty() { "code" } else { label };
+    let label = if lang.is_empty() { "code" } else { lang };
     let left = format!("─ {label} ");
     let hint = " ctrl+g to copy ";
+    let left_w = theme::cell_width(&left);
+    let hint_w = theme::cell_width(hint);
     let mut spans = vec![Span::styled("╭", theme::dim())];
-    if left.len() + hint.len() + 1 <= inner {
-        let rule = inner - left.len() - hint.len();
+    if left_w + hint_w < inner {
         spans.push(Span::styled(left, Style::new().bold()));
-        spans.push(Span::styled("─".repeat(rule), theme::dim()));
+        spans.push(Span::styled("─".repeat(inner - left_w - hint_w), theme::dim()));
         spans.push(Span::styled(hint, theme::dim()));
-    } else if left.len() + 1 <= inner {
-        let rule = inner - left.len();
+    } else if left_w < inner {
         spans.push(Span::styled(left, Style::new().bold()));
-        spans.push(Span::styled("─".repeat(rule), theme::dim()));
+        spans.push(Span::styled("─".repeat(inner - left_w), theme::dim()));
     } else {
         spans.push(Span::styled("─".repeat(inner), theme::dim()));
     }
@@ -135,25 +299,24 @@ fn code_header(info: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// One code line inside the box: a shaded band padded to full width with dim
-/// side borders. Long lines wrap inside the band.
+/// One code line inside the box: `│ code… │` on a shaded band, `width` cells
+/// wide. Tabs become four spaces (a raw tab jumps past the border); long
+/// lines wrap inside the band.
 fn code_body(line: &str, width: usize) -> Vec<Line<'static>> {
     let shade = Style::new().bg(Color::DarkGray);
-    let inner = width.saturating_sub(2);
-    let band = inner.saturating_sub(2).max(1);
+    let band = width.saturating_sub(4).max(1);
     let rows = wrap_styled(
-        vec![Span::styled(line.to_string(), shade)],
-        band.saturating_sub(1).max(1),
+        vec![Span::styled(line.replace('\t', "    "), shade)],
+        band,
         Span::raw(""),
         Span::raw(""),
     );
     rows.into_iter()
         .map(|row| {
-            let used = theme::line_width(&row);
-            let pad = band.saturating_sub(1 + used);
+            let pad = band.saturating_sub(theme::line_width(&row));
             let mut spans = vec![Span::styled("│", theme::dim()), Span::styled(" ", shade)];
             spans.extend(row.spans);
-            spans.push(Span::styled(" ".repeat(pad), shade));
+            spans.push(Span::styled(" ".repeat(pad + 1), shade));
             spans.push(Span::styled("│", theme::dim()));
             Line::from(spans)
         })
@@ -168,113 +331,6 @@ fn code_footer(width: usize) -> Line<'static> {
         Span::styled("─".repeat(inner), theme::dim()),
         Span::styled("╯", theme::dim()),
     ])
-}
-
-/// Recognize `12.` / `3)` markers, returning the byte length of the marker.
-fn ordered_marker_len(text: &str) -> Option<usize> {
-    let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 || digits > 9 {
-        return None;
-    }
-    let rest = text[digits..].chars().next()?;
-    if rest == '.' || rest == ')' {
-        Some(digits + rest.len_utf8())
-    } else {
-        None
-    }
-}
-
-/// Inline formatting: `**bold**`, `*italic*`, `` `code` `` and links.
-fn flush_inline(
-    out: &mut Vec<Span<'static>>,
-    buf: &mut String,
-    base: Style,
-    bold: bool,
-    italic: bool,
-    code: bool,
-) {
-    if buf.is_empty() {
-        return;
-    }
-    let mut style = base;
-    if bold {
-        style = style.bold();
-    }
-    if italic {
-        style = style.italic();
-    }
-    if code {
-        style = style.fg(theme::ACCENT);
-    }
-    out.push(Span::styled(std::mem::take(buf), style));
-}
-
-pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let mut bold = false;
-    let mut italic = false;
-    let mut code = false;
-
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '`' {
-            flush_inline(&mut out, &mut buf, base, bold, italic, code);
-            code = !code;
-            i += 1;
-        } else if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            flush_inline(&mut out, &mut buf, base, bold, italic, code);
-            bold = !bold;
-            i += 2;
-        } else if c == '*' {
-            flush_inline(&mut out, &mut buf, base, bold, italic, code);
-            italic = !italic;
-            i += 1;
-        } else if c == '[' {
-            if let Some((label, end)) = parse_link(&chars, i) {
-                flush_inline(&mut out, &mut buf, base, bold, italic, code);
-                out.push(Span::styled(
-                    label.iter().collect::<String>(),
-                    Style::new().underlined(),
-                ));
-                i = end;
-            } else {
-                buf.push(c);
-                i += 1;
-            }
-        } else {
-            buf.push(c);
-            i += 1;
-        }
-    }
-    flush_inline(&mut out, &mut buf, base, bold, italic, code);
-    out
-}
-
-/// Parse `[label](url)` starting at `[`; returns `(label, index_after_close)`.
-fn parse_link(chars: &[char], start: usize) -> Option<(Vec<char>, usize)> {
-    let mut i = start + 1;
-    let mut label = Vec::new();
-    while i < chars.len() && chars[i] != ']' {
-        if chars[i] == '[' {
-            return None; // nested brackets are not links
-        }
-        label.push(chars[i]);
-        i += 1;
-    }
-    if i + 1 >= chars.len() || chars[i] != ']' || chars[i + 1] != '(' {
-        return None;
-    }
-    i += 2;
-    while i < chars.len() && chars[i] != ')' {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return None;
-    }
-    Some((label, i + 1))
 }
 
 #[cfg(test)]
@@ -293,6 +349,14 @@ mod tests {
             .collect()
     }
 
+    fn span<'a>(lines: &'a [Line<'static>], text: &str) -> &'a Span<'static> {
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains(text))
+            .unwrap_or_else(|| panic!("no span with {text:?}"))
+    }
+
     #[test]
     fn bullets_use_the_dot_glyph_and_hanging_indent() {
         let lines = render("- first item\n- second item", 40);
@@ -302,12 +366,27 @@ mod tests {
     }
 
     #[test]
+    fn ordered_and_nested_lists_keep_their_markers_and_indent() {
+        let text = plain(&render("1. one\n2. two\n   - inner", 40));
+        assert_eq!(text, vec!["1. one", "2. two", "   • inner"]);
+    }
+
+    #[test]
     fn headings_and_code_blocks_render() {
         let lines = render("## Title\n```rust\nlet x = 1;\n```\ndone", 40);
         let text = plain(&lines);
         assert_eq!(text[0], "Title");
         assert!(text.iter().any(|l| l.contains("let x = 1;")));
         assert_eq!(text.last().unwrap(), "done");
+    }
+
+    #[test]
+    fn heading_levels_one_and_two_are_underlined_three_is_not() {
+        let lines = render("## Two\n\n### Three", 40);
+        assert!(span(&lines, "Two").style.add_modifier.contains(Modifier::UNDERLINED));
+        let three = span(&lines, "Three").style.add_modifier;
+        assert!(three.contains(Modifier::BOLD));
+        assert!(!three.contains(Modifier::UNDERLINED));
     }
 
     #[test]
@@ -323,6 +402,25 @@ mod tests {
     }
 
     #[test]
+    fn every_row_of_a_code_box_is_exactly_as_wide_as_the_terminal() {
+        for width in [20, 40, 80] {
+            let lines = render("```rust\nlet x = 1;\nfn long_function_name_that_wraps() {}\n```", width);
+            for line in &lines {
+                assert_eq!(theme::line_width(line), width, "{:?}", plain(&lines));
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_and_fence_variants_in_code_are_kept() {
+        let text = plain(&render("~~~\n\tx\n~~~", 40));
+        assert!(text.iter().any(|l| l.contains("    x")), "{text:?}");
+        let text = plain(&render("````md\n```\ninner\n```\n````", 40));
+        assert_eq!(text.iter().filter(|l| l.starts_with('╭')).count(), 1, "{text:?}");
+        assert!(text.iter().any(|l| l.contains("```")));
+    }
+
+    #[test]
     fn multiple_code_blocks_each_get_a_box() {
         let lines = render("```a\n1\n```\ntext\n```\n2\n```", 40);
         let text = plain(&lines);
@@ -334,18 +432,26 @@ mod tests {
 
     #[test]
     fn inline_styles_are_applied() {
-        let spans = inline("**bold** and `code`", Style::new());
-        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert!(spans
-            .iter()
-            .any(|s| s.content == "code" && s.style.fg == Some(theme::ACCENT)));
+        let lines = render("**bold** and `code`", 40);
+        assert!(span(&lines, "bold").style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span(&lines, "code").style.fg, Some(theme::ACCENT));
+    }
+
+    #[test]
+    fn a_star_inside_inline_code_does_not_italicize_the_rest() {
+        let lines = render("`a*b` then plain", 40);
+        assert!(!span(&lines, "plain").style.add_modifier.contains(Modifier::ITALIC));
     }
 
     #[test]
     fn links_parse_to_label() {
-        let spans = inline("see [docs](https://example.com) now", Style::new());
-        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(joined, "see docs now");
+        let text = plain(&render("see [docs](https://example.com) now", 40));
+        assert_eq!(text, vec!["see docs now"]);
+    }
+
+    #[test]
+    fn single_line_breaks_inside_a_paragraph_are_kept() {
+        assert_eq!(plain(&render("line one\nline two", 40)), vec!["line one", "line two"]);
     }
 
     #[test]

@@ -6,7 +6,8 @@ use crate::app::{App, Cell};
 use crate::ui::{markdown, theme, thinking};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
-use std::env;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let width = area.width.max(20) as usize;
@@ -20,10 +21,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     // Pair tool results with the call that produced them so results can be
     // rendered compactly (a successful read needs no row at all).
-    let mut call_names: Vec<(String, String)> = Vec::new();
+    // The latest call seen with each id wins, as a result follows its call.
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
     for cell in &app.cells {
         if let Cell::ToolCall { name, id, .. } = cell {
-            call_names.push((id.clone(), name.clone()));
+            call_names.insert(id, name);
         }
         let before = lines.len();
         match cell {
@@ -35,11 +37,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 content,
                 is_error,
             } => {
-                let call_name = call_names
-                    .iter()
-                    .rev()
-                    .find(|(cid, _)| cid == id)
-                    .map(|(_, name)| name.as_str());
+                let call_name = call_names.get(id.as_str()).copied();
                 lines.extend(tool_result_lines(id, content, *is_error, width, call_name));
             }
             _ => lines.extend(cell_lines(cell, width, app)),
@@ -48,8 +46,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::from(""));
         }
     }
-    if !app.response.is_empty() {
-        lines.extend(assistant_lines(&app.response, width, app));
+    let (reasoning, answer) = app.live_output();
+    if !reasoning.is_empty() {
+        let open = app.streaming && answer.trim().is_empty();
+        lines.extend(thinking::render_segment(
+            &reasoning,
+            width,
+            open,
+            app.show_thinking,
+            app.reasoning_secs,
+            app.elapsed_ms(),
+        ));
+        lines.push(Line::from(""));
+    }
+    if !answer.trim().is_empty() {
+        lines.extend(markdown::render(answer, width));
         lines.push(Line::from(""));
     }
 
@@ -61,12 +72,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let total = lines.len();
+    // Hand only the visible rows to the widget. Its own scroll offset is a
+    // u16 and wrapped around past 65,535 lines, jumping to the wrong place.
     let height = area.height as usize;
-    let skip = total
-        .saturating_sub(height)
-        .saturating_sub(app.scroll_from_bottom as usize);
-    frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), area);
+    let end = lines
+        .len()
+        .saturating_sub(app.scroll_from_bottom as usize)
+        .max(height.min(lines.len()));
+    lines.truncate(end);
+    lines.drain(..end.saturating_sub(height));
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// The `>_< chatTUI (vX)` card shown at the top of every session.
@@ -135,38 +150,16 @@ fn header_lines(app: &App, max_inner: usize) -> Vec<Line<'static>> {
     ]
 }
 
+/// The app never changes its working directory, so it is read once
+/// instead of on every frame.
 fn current_dir() -> String {
-    env::current_dir()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "?".into())
-}
-
-/// Assistant output, with any `<think> … </think>` reasoning peeled off into
-/// its own animated / collapsible cell above the answer.
-fn assistant_lines(text: &str, width: usize, app: &App) -> Vec<Line<'static>> {
-    let segments = thinking::split(text);
-    if !segments.iter().any(|segment| segment.thinking) {
-        return markdown::render(text, width);
-    }
-    let mut lines = Vec::new();
-    for segment in segments {
-        if segment.thinking {
-            lines.extend(thinking::render_segment(
-                &segment.text,
-                width,
-                segment.open,
-                app.show_thinking,
-                app.elapsed_ms(),
-            ));
-            lines.push(Line::from(""));
-        } else if !segment.text.trim().is_empty() {
-            lines.extend(markdown::render(
-                segment.text.trim_start_matches('\n'),
-                width,
-            ));
-        }
-    }
-    lines
+    static DIR: OnceLock<String> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "?".into())
+    })
+    .clone()
 }
 
 /// One compact activity row per tool call. The full arguments stay in the
@@ -303,7 +296,10 @@ fn cell_lines(cell: &Cell, width: usize, app: &App) -> Vec<Line<'static>> {
             theme::user_prefix(),
             Span::raw("  "),
         ),
-        Cell::Assistant(text) => assistant_lines(text, width, app),
+        Cell::Assistant(text) => markdown::render(text, width),
+        Cell::Reasoning(text, secs) => {
+            thinking::render_segment(text, width, false, app.show_thinking, *secs, 0)
+        }
         Cell::Error(text) => {
             let style = Style::new().fg(theme::ERROR_COLOR);
             theme::wrap_styled(
@@ -325,5 +321,41 @@ fn cell_lines(cell: &Cell, width: usize, app: &App) -> Vec<Line<'static>> {
             content,
             is_error,
         } => tool_result_lines(id, content, *is_error, width, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::session::manager::SessionManager;
+    use ratatui::backend::TestBackend;
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), app))
+            .unwrap();
+        terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn a_transcript_longer_than_65535_lines_still_shows_its_end_and_scrolls() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        // Each notice takes two rows: ~140,000 rows in total.
+        app.cells = (0..70_000).map(|n| Cell::Notice(format!("note {n}"))).collect();
+        assert!(screen(&app).contains("note 69999"));
+        app.scroll_from_bottom = 20;
+        let scrolled = screen(&app);
+        assert!(scrolled.contains("note 69989"), "{scrolled}");
+        assert!(!scrolled.contains("note 69999"));
+    }
+
+    #[test]
+    fn scrolling_past_the_top_shows_the_top_not_an_empty_screen() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = (0..20).map(|n| Cell::Notice(format!("note {n}"))).collect();
+        app.scroll_from_bottom = u16::MAX;
+        assert!(screen(&app).contains("chatTUI"));
     }
 }

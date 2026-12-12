@@ -7,11 +7,15 @@
 //!   the model's input context window);
 //! - streaming deltas arrive as `content_block_delta` events with
 //!   `delta.text`, and the model list is `{"data":[{"id": …}]}`.
+//! - reasoning streams as `thinking` blocks (`thinking_delta`, then a
+//!   `signature_delta`). The text streams as reasoning events, and the blocks
+//!   before each `tool_use` are kept verbatim in that call's signature:
+//!   the API requires them back, unmodified, with the tool results.
 //! - Tool calling uses `tools` + `tool_use` blocks and `tool_result` in user messages.
 
 use super::{bounded_body, check_request_size, publish_usage, ChatBackend, HttpTimeouts};
 use crate::api::error::{classify_failure, error_detail};
-use crate::api::sse::{SseReader, MAX_CONSECUTIVE_SSE_PARSE_FAILURES};
+use crate::api::sse::SseReader;
 use crate::api::types::{
     CompletionRequest, Failure, ReasoningEffort, Role, StreamEvent, TokenUsage, ToolCall,
     MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN,
@@ -130,12 +134,15 @@ impl AnthropicBackend {
         // text or tool-call data within the configured progress window.
         let mut progress_deadline = std::time::Instant::now() + self.idle_timeout;
         let mut emitted = false;
-        let mut bad_lines = 0usize;
         let mut usage = None;
         let mut stop_reason = String::new();
         let mut saw_message_stop = false;
         let mut tool_builders: BTreeMap<usize, AnthropicToolBuilder> = BTreeMap::new();
         let mut completed_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        // Reasoning blocks: the one being streamed, and the finished ones
+        // waiting for the next tool_use block to carry them.
+        let mut open_thinking: BTreeMap<usize, Value> = BTreeMap::new();
+        let mut finished_thinking: Vec<Value> = Vec::new();
 
         let mut stream_ended = false;
         loop {
@@ -183,23 +190,11 @@ impl AnthropicBackend {
                 }
             };
             for data in payloads {
-                let value: Value = match serde_json::from_str(&data) {
-                    Ok(value) => {
-                        bad_lines = 0;
-                        value
-                    }
-                    Err(_) => {
-                        // Gateways occasionally emit junk or keep-alive
-                        // lines; a single one must not kill the stream. Only
-                        // a run of consecutive garbage is treated as broken.
-                        bad_lines += 1;
-                        if bad_lines >= MAX_CONSECUTIVE_SSE_PARSE_FAILURES {
-                            return Err(Failure::Fatal(format!(
-                                "the stream sent {bad_lines} unparseable lines in a row (last: {data})"
-                            )));
-                        }
-                        continue;
-                    }
+                // Gateways sometimes send junk or keep-alive lines: skip
+                // them. They are not progress, so a stream of nothing but
+                // junk still ends at the idle timeout.
+                let Ok(value) = serde_json::from_str::<Value>(&data) else {
+                    continue;
                 };
                 if let Some(next) = parse_usage(&value, usage) {
                     usage = Some(next);
@@ -208,7 +203,15 @@ impl AnthropicBackend {
                     Some("content_block_start") => {
                         let index = value["index"].as_u64().unwrap_or(0) as usize;
                         if let Some(block_type) = value["content_block"]["type"].as_str() {
-                            if block_type == "tool_use" {
+                            if block_type == "thinking" {
+                                open_thinking.insert(
+                                    index,
+                                    json!({"type": "thinking", "thinking": "", "signature": ""}),
+                                );
+                            } else if block_type == "redacted_thinking" {
+                                // Opaque safety-redacted reasoning: replay as received.
+                                finished_thinking.push(value["content_block"].clone());
+                            } else if block_type == "tool_use" {
                                 let id = value["content_block"]["id"]
                                     .as_str()
                                     .unwrap_or("")
@@ -233,12 +236,39 @@ impl AnthropicBackend {
                                 progress_deadline = std::time::Instant::now() + self.idle_timeout;
                                 tool_builders.insert(index, AnthropicToolBuilder {
                                     id, name, input_json: String::new(), fallback_input,
+                                    thinking: std::mem::take(&mut finished_thinking),
                                 });
                             }
                         }
                     }
                     Some("content_block_delta") => {
                         let index = value["index"].as_u64().unwrap_or(0) as usize;
+                        if let Some(block) = open_thinking.get_mut(&index) {
+                            // Reasoning is progress: a long think must not
+                            // look like a stalled stream.
+                            let field = if value["delta"]["thinking"].is_string() {
+                                "thinking"
+                            } else {
+                                "signature"
+                            };
+                            let piece = value["delta"][field].as_str().unwrap_or("");
+                            let mut stored = block[field].as_str().unwrap_or("").to_string();
+                            if stored.len().saturating_add(piece.len()) > MAX_TOOL_ARGUMENT_BYTES {
+                                return Err(Failure::Fatal("reasoning block exceeded the size limit".into()));
+                            }
+                            stored.push_str(piece);
+                            block[field] = Value::String(stored);
+                            if !piece.is_empty() {
+                                progress_deadline = std::time::Instant::now() + self.idle_timeout;
+                            }
+                            if field == "thinking" && !piece.is_empty() {
+                                tx.send(StreamEvent::Reasoning(piece.into()))
+                                    .await
+                                    .map_err(|_| Failure::Fatal("stream receiver closed".into()))?;
+                                emitted = true;
+                            }
+                            continue;
+                        }
                         if let Some(text) = value["delta"]["text"].as_str() {
                             tx.send(StreamEvent::Delta(text.into()))
                                 .await
@@ -262,6 +292,9 @@ impl AnthropicBackend {
                     }
                     Some("content_block_stop") => {
                         let index = value["index"].as_u64().unwrap_or(0) as usize;
+                        if let Some(block) = open_thinking.remove(&index) {
+                            finished_thinking.push(block);
+                        }
                         if let Some(builder) = tool_builders.remove(&index) {
                             if builder.name.is_empty() {
                                 return Err(Failure::Fatal("tool use omitted its function name".into()));
@@ -352,11 +385,16 @@ fn request_body(request: &CompletionRequest) -> Result<Value, Failure> {
             Role::Assistant => {
                 // Check if assistant has tool_calls
                 if let Some(tool_calls) = &message.tool_calls {
+                    // Each call's reasoning blocks go back unmodified, right
+                    // before it; the text follows the first call's reasoning,
+                    // where the model wrote it.
                     let mut content_blocks = Vec::new();
-                    if !message.content.is_empty() {
-                        content_blocks.push(json!({ "type": "text", "text": message.content }));
-                    }
+                    let mut text = (!message.content.is_empty()).then_some(&message.content);
                     for tc in tool_calls {
+                        content_blocks.extend(replayed_thinking(tc));
+                        if let Some(text) = text.take() {
+                            content_blocks.push(json!({ "type": "text", "text": text }));
+                        }
                         let input: Value = serde_json::from_str(&tc.arguments).unwrap_or(json!({}));
                         content_blocks.push(json!({
                             "type": "tool_use",
@@ -403,9 +441,11 @@ fn request_body(request: &CompletionRequest) -> Result<Value, Failure> {
         "model": request.model,
         "messages": messages,
         "max_tokens": request.max_output_tokens,
-        "temperature": request.temperature,
         "stream": true,
     });
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
     add_reasoning_effort(&mut body, &request.model, request.reasoning_effort)?;
     if let Some(text) = system {
         body["system"] = Value::String(text);
@@ -430,31 +470,48 @@ fn add_reasoning_effort(
     model: &str,
     effort: ReasoningEffort,
 ) -> Result<(), Failure> {
-    if effort != ReasoningEffort::Auto {
-        let lower_model = model.to_ascii_lowercase();
-        if !(lower_model.starts_with("claude-sonnet-4-5")
-            || lower_model.starts_with("claude-opus-4-5")
-            || lower_model.starts_with("claude-haiku-4-5")
-            || lower_model.starts_with("claude-sonnet-4-6")
-            || lower_model.starts_with("claude-opus-4-6"))
-        {
-            return Err(Failure::Fatal(format!(
-                "reasoning effort controls are not configured for Anthropic model {model}"
-            )));
-        }
+    let lower_model = model.to_ascii_lowercase();
+    // Claude 4.5 models only take a fixed thinking budget ("adaptive" is a
+    // 400 there); Claude 4.6 takes adaptive thinking with an effort level.
+    let budget_only = ["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"]
+        .iter()
+        .any(|prefix| lower_model.starts_with(prefix));
+    let adaptive = ["claude-sonnet-4-6", "claude-opus-4-6"]
+        .iter()
+        .any(|prefix| lower_model.starts_with(prefix));
+    if effort != ReasoningEffort::Auto && !budget_only && !adaptive {
+        return Err(Failure::Fatal(format!(
+            "reasoning effort controls are not configured for Anthropic model {model}"
+        )));
     }
-    match effort {
-        ReasoningEffort::Auto => {}
+    let budget = match effort {
+        ReasoningEffort::Auto => return Ok(()),
         ReasoningEffort::Off => {
             body["thinking"] = json!({"type": "disabled"});
+            return Ok(());
         }
-        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
-            body.as_object_mut().expect("request body is an object").remove("temperature");
-            body["thinking"] = json!({"type": "adaptive"});
-            body["output_config"] = json!({"effort": effort.as_str()});
-        }
+        // Each budget stays below the 8,192-token chat output cap.
+        ReasoningEffort::Low => 1024,
+        ReasoningEffort::Medium => 2048,
+        ReasoningEffort::High => 4096,
+    };
+    // Thinking is incompatible with a custom temperature.
+    body.as_object_mut().expect("request body is an object").remove("temperature");
+    if budget_only {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    } else {
+        body["thinking"] = json!({"type": "adaptive"});
+        body["output_config"] = json!({"effort": effort.as_str()});
     }
     Ok(())
+}
+
+/// The reasoning blocks stored with `tc` by the stream parser, if any.
+fn replayed_thinking(tc: &ToolCall) -> Vec<Value> {
+    tc.signature
+        .as_deref()
+        .and_then(|signature| serde_json::from_str::<Vec<Value>>(signature).ok())
+        .unwrap_or_default()
 }
 
 struct AnthropicToolBuilder {
@@ -462,6 +519,8 @@ struct AnthropicToolBuilder {
     name: String,
     input_json: String,
     fallback_input: Option<String>,
+    /// Reasoning blocks streamed right before this call.
+    thinking: Vec<Value>,
 }
 
 impl AnthropicToolBuilder {
@@ -471,7 +530,12 @@ impl AnthropicToolBuilder {
         } else {
             self.input_json
         };
-        ToolCall::new(self.id, self.name, args)
+        let call = ToolCall::new(self.id, self.name, args);
+        if self.thinking.is_empty() {
+            call
+        } else {
+            call.with_signature(Value::Array(self.thinking).to_string())
+        }
     }
 }
 
@@ -530,7 +594,7 @@ mod tests {
                 Message::tool_result("c1", "output"),
             ],
             "claude-sonnet-4-5".into(),
-            0.7,
+            None,
         );
         let body = request_body(&request).unwrap();
         assert_eq!(body["system"], "active policy");
@@ -554,13 +618,27 @@ mod tests {
         assert_eq!(disabled["thinking"]["type"], json!("disabled"));
         assert!(disabled.get("output_config").is_none());
 
+        // Claude 4.5 rejects adaptive thinking: it gets a fixed budget.
+        for (effort, budget) in [
+            (ReasoningEffort::Low, 1024),
+            (ReasoningEffort::Medium, 2048),
+            (ReasoningEffort::High, 4096),
+        ] {
+            let mut body = json!({"temperature": 0.5});
+            add_reasoning_effort(&mut body, "claude-sonnet-4-5", effort).unwrap();
+            assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": budget}));
+            assert!(body.get("output_config").is_none());
+            assert!(body.get("temperature").is_none());
+        }
+
+        // Claude 4.6 uses adaptive thinking with an effort level.
         for (effort, expected) in [
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::Medium, "medium"),
             (ReasoningEffort::High, "high"),
         ] {
             let mut body = json!({});
-            add_reasoning_effort(&mut body, "claude-sonnet-4-5", effort).unwrap();
+            add_reasoning_effort(&mut body, "claude-sonnet-4-6", effort).unwrap();
             assert_eq!(body["thinking"]["type"], json!("adaptive"));
             assert_eq!(body["output_config"]["effort"], json!(expected));
         }
@@ -570,5 +648,139 @@ mod tests {
             add_reasoning_effort(&mut unknown_model, "claude-3-7-sonnet", ReasoningEffort::High),
             Err(Failure::Fatal(message)) if message.contains("not configured")
         ));
+    }
+
+    #[test]
+    fn reasoning_blocks_are_replayed_unmodified_before_their_tool_call() {
+        use crate::api::types::Message;
+        let thinking = json!([
+            {"type": "thinking", "thinking": "plan", "signature": "sig-1"},
+            {"type": "redacted_thinking", "data": "opaque"}
+        ]);
+        let request = CompletionRequest::new(
+            vec![
+                Message::new(Role::User, "task"),
+                Message::new(Role::Assistant, "Let me look.").with_tool_calls(vec![
+                    ToolCall::new("c1", "read_file", "{}").with_signature(thinking.to_string()),
+                    ToolCall::new("c2", "list_files", "{}"),
+                ]),
+                Message::tool_result("c1", "a"),
+                Message::tool_result("c2", "b"),
+            ],
+            "claude-sonnet-4-5".into(),
+            None,
+        );
+        let body = request_body(&request).unwrap();
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0], thinking[0]);
+        assert_eq!(content[1], thinking[1]);
+        assert_eq!(content[2], json!({"type": "text", "text": "Let me look."}));
+        assert_eq!(content[3]["id"], "c1");
+        assert_eq!(content[4]["id"], "c2");
+    }
+
+    /// Serve one canned SSE response on a local port. Each event is sent
+    /// after its own pause.
+    async fn serve_sse(events: Vec<(String, Duration)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 64 * 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            for (event, pause) in events {
+                tokio::time::sleep(pause).await;
+                socket.write_all(format!("data: {event}\n\n").as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn long_thinking_counts_as_progress_and_is_kept_for_the_tool_call() {
+        let now = Duration::ZERO;
+        let mut events = vec![
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}).to_string(),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "thinking", "thinking": "", "signature": ""}}).to_string(),
+        ]
+        .into_iter()
+        .map(|event| (event, now))
+        .collect::<Vec<_>>();
+        // Five thinking pieces 300 ms apart: longer than the 1 s idle limit
+        // in total, but never quiet for that long.
+        for piece in ["a", "b", "c", "d", "e"] {
+            events.push((
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": piece}}).to_string(),
+                Duration::from_millis(300),
+            ));
+        }
+        // The rest of the message follows at once, as it does in practice.
+        events.extend([
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "signature_delta", "signature": "sig"}}).to_string(),
+            json!({"type": "content_block_stop", "index": 0}).to_string(),
+            json!({"type": "content_block_start", "index": 1,
+                   "content_block": {"type": "tool_use", "id": "c1", "name": "list_files", "input": {}}}).to_string(),
+            json!({"type": "content_block_stop", "index": 1}).to_string(),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}).to_string(),
+            json!({"type": "message_stop"}).to_string(),
+        ].map(|event| (event, now)));
+        let base_url = serve_sse(events).await;
+        let backend = AnthropicBackend::new(
+            "test-key".into(),
+            base_url,
+            HttpTimeouts { connect: Duration::from_secs(5), idle: Duration::from_secs(1) },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let request = CompletionRequest::new(vec![], "claude-sonnet-4-5".into(), None);
+        backend.stream_inner(request, tx).await.unwrap();
+
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                StreamEvent::Delta(delta) => text.push_str(&delta),
+                StreamEvent::Reasoning(piece) => reasoning.push_str(&piece),
+                StreamEvent::ToolCall(call) => calls.push(call),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "abcde");
+        assert!(text.is_empty(), "reasoning must not reach the answer text: {text}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            replayed_thinking(&calls[0]),
+            vec![json!({"type": "thinking", "thinking": "abcde", "signature": "sig"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn junk_lines_in_the_stream_are_skipped_not_fatal() {
+        let now = Duration::ZERO;
+        let mut events: Vec<(String, Duration)> = (0..8).map(|_| ("not json".to_string(), now)).collect();
+        events.extend([
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "ok"}}).to_string(),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}).to_string(),
+            json!({"type": "message_stop"}).to_string(),
+        ].map(|event| (event, now)));
+        let backend = AnthropicBackend::new(
+            "test-key".into(),
+            serve_sse(events).await,
+            HttpTimeouts { connect: Duration::from_secs(5), idle: Duration::from_secs(5) },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let request = CompletionRequest::new(vec![], "claude-sonnet-4-5".into(), None);
+        backend.stream_inner(request, tx).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Delta(text)) if text == "ok"));
     }
 }
