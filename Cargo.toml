@@ -1,6 +1,6 @@
 [package]
 name = "chat-tui"
-version = "0.2.18"
+version = "0.2.20"
 edition = "2021"
 description = "A keyboard-first terminal interface for OpenAI-compatible chat APIs"
 

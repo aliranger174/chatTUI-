@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "chat-tui"
-version = "0.2.18"
+version = "0.2.20"
 dependencies = [
  "anyhow",
  "base64",

@@ -7,14 +7,13 @@ use crate::api::types::{
     MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN, MAX_REQUEST_BYTES,
 };
 use crate::app::{
-    App, Cell, RetryView, ToolRound, AGENT_CONSECUTIVE_FAILURE_LIMIT, AGENT_STAGNATION_LIMIT,
+    App, RetryView, ToolRound, AGENT_CONSECUTIVE_FAILURE_LIMIT, AGENT_STAGNATION_LIMIT,
 };
 use crate::sandbox::permissions::ToolKind;
 use crate::session::manager::ToolCallRecord;
 use crate::tools;
 use crate::tools::web::WebRequest;
 use anyhow::Result;
-use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -159,11 +158,11 @@ impl App {
         }
 
         // Pair results with their OWN assistant turn, not a global set of
-        // ids: gateways may reuse the same id in later turns. Orphaned or
-        // duplicate results are excluded from the API request, not from the
-        // saved transcript. A missing result may mean the tool ran before a
-        // crash, so never claim it definitely did not run.
-        let (mut messages, backfilled, excluded, repaired_ids) = pair_history_tools(messages);
+        // ids: gateways may reuse the same id in later turns. Orphaned
+        // results are excluded from the API request, not from the saved
+        // transcript. A missing result may mean the tool ran before a crash,
+        // so never claim it definitely did not run.
+        let (mut messages, backfilled, excluded) = pair_history_tools(messages);
         if repaired_args > 0 {
             self.push_notice(format!(
                 "repaired {repaired_args} truncated tool call(s) in history before replay"
@@ -174,14 +173,9 @@ impl App {
                 "backfilled {backfilled} missing tool result(s) from an interrupted round"
             ));
         }
-        if repaired_ids > 0 {
-            self.push_notice(format!(
-                "repaired {repaired_ids} duplicate or empty tool call id(s) for API replay"
-            ));
-        }
         if excluded > 0 {
             self.push_notice(format!(
-                "excluded {excluded} orphan or duplicate tool result(s) from API replay; saved history is unchanged"
+                "excluded {excluded} orphan tool result(s) from API replay; saved history is unchanged"
             ));
         }
 
@@ -260,11 +254,6 @@ impl App {
             previous,
         };
         let identity = super::context::ContextIdentity::new(self);
-        let anchor = self
-            .context_view
-            .as_ref()
-            .filter(|view| view.identity == identity)
-            .and_then(|view| view.anchor.clone());
         let request = crate::api::types::CompletionRequest::new(messages, model, temperature)
             .with_reasoning_effort(reasoning_effort)
             .with_tools(tool_defs);
@@ -276,7 +265,6 @@ impl App {
                 request,
                 source,
                 budget,
-                anchor,
                 focus,
                 identity,
             })
@@ -758,12 +746,13 @@ impl App {
 /// Normalize a saved transcript for API replay without modifying the on-disk
 /// history. Results must immediately follow the assistant turn that requested
 /// them, including when ids were reused in a later turn or a crash cut a
-/// round short. Matching uses the original id before any duplicate-id repair.
-fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize, usize) {
+/// round short. Call ids within one turn are unique: duplicates and empty
+/// ids are rejected when the stream arrives, so they never reach history.
+fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize) {
     let mut iter = messages.into_iter().peekable();
     let mut paired = Vec::new();
-    let (mut backfilled, mut excluded, mut repaired_ids) = (0, 0, 0);
-    while let Some(mut message) = iter.next() {
+    let (mut backfilled, mut excluded) = (0, 0);
+    while let Some(message) = iter.next() {
         if message.role == Role::Tool {
             excluded += 1;
             continue;
@@ -781,25 +770,12 @@ fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize, us
         while iter.peek().is_some_and(|next| next.role == Role::Tool) {
             results.push(iter.next().expect("peeked a tool result"));
         }
-        let mut seen = HashSet::new();
-        let turn = paired.len();
         let mut ordered = Vec::new();
-        for (index, call) in message.tool_calls.as_mut().expect("checked above").iter_mut().enumerate() {
-            let original_id = call.id.clone();
-            if call.id.is_empty() || !seen.insert(call.id.clone()) {
-                call.id = format!("{}:replay_{turn}_{index}", call.name);
-                // A malformed legacy history might already contain that id.
-                while !seen.insert(call.id.clone()) {
-                    call.id.push('_');
-                }
-                repaired_ids += 1;
-            }
+        for call in message.tool_calls.as_ref().expect("checked above") {
             if let Some(pos) = results.iter().position(|result: &Message| {
-                result.tool_call_id.as_deref() == Some(original_id.as_str())
+                result.tool_call_id.as_deref() == Some(call.id.as_str())
             }) {
-                let mut result = results.remove(pos);
-                result.tool_call_id = Some(call.id.clone());
-                ordered.push(result);
+                ordered.push(results.remove(pos));
             } else {
                 ordered.push(Message::tool_result(
                     call.id.clone(),
@@ -812,7 +788,7 @@ fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize, us
         paired.push(message);
         paired.extend(ordered);
     }
-    (paired, backfilled, excluded, repaired_ids)
+    (paired, backfilled, excluded)
 }
 
 #[cfg(test)]
@@ -921,7 +897,7 @@ mod tests {
 
     #[test]
     fn replay_omits_empty_assistant_turns_without_tools() {
-        let (paired, backfilled, excluded, repaired) = pair_history_tools(vec![
+        let (paired, backfilled, excluded) = pair_history_tools(vec![
             Message::new(Role::User, "question"),
             // A reasoning-only turn: its saved content is empty.
             Message::new(Role::Assistant, ""),
@@ -929,7 +905,7 @@ mod tests {
             Message::new(Role::Assistant, "partial answer"),
             Message::new(Role::User, "next question"),
         ]);
-        assert_eq!((backfilled, excluded, repaired), (0, 0, 0));
+        assert_eq!((backfilled, excluded), (0, 0));
         let turns: Vec<_> = paired
             .iter()
             .map(|message| (message.role, message.content.as_str()))
@@ -947,13 +923,13 @@ mod tests {
     #[test]
     fn replay_preserves_tool_only_turns_and_literal_content() {
         let call = ToolCall::new("c1", "read_file", "{}").with_signature("opaque-signature");
-        let (paired, backfilled, excluded, repaired) = pair_history_tools(vec![
+        let (paired, backfilled, excluded) = pair_history_tools(vec![
             Message::new(Role::User, "<think>literal prompt</think>"),
             Message::new(Role::Assistant, "").with_tool_calls(vec![call.clone()]),
             Message::tool_result("c1", "<think>literal file content</think>"),
             Message::new(Role::User, ""),
         ]);
-        assert_eq!((backfilled, excluded, repaired), (0, 0, 0));
+        assert_eq!((backfilled, excluded), (0, 0));
         assert_eq!(paired.len(), 4);
         assert_eq!(paired[0].content, "<think>literal prompt</think>");
         assert_eq!(paired[1].role, Role::Assistant);
@@ -968,12 +944,12 @@ mod tests {
     fn replay_pairs_reused_ids_with_their_own_turn_only() {
         let a = Message::new(Role::Assistant, "")
             .with_tool_calls(vec![ToolCall::new("same", "read_file", "{}")]);
-        let (paired, backfilled, excluded, repaired) = pair_history_tools(vec![
+        let (paired, backfilled, excluded) = pair_history_tools(vec![
             a.clone(), Message::tool_result("same", "first result"),
             a, Message::new(Role::User, "next question"),
             Message::tool_result("same", "orphaned late result"),
         ]);
-        assert_eq!((backfilled, excluded, repaired), (1, 1, 0));
+        assert_eq!((backfilled, excluded), (1, 1));
         assert_eq!(paired.len(), 5);
         assert_eq!(paired[1].content, "first result");
         assert_eq!(paired[2].role, Role::Assistant);
@@ -982,21 +958,19 @@ mod tests {
     }
 
     #[test]
-    fn replay_repairs_duplicate_ids_and_reorders_results() {
+    fn replay_puts_results_in_the_order_of_their_calls() {
         let assistant = Message::new(Role::Assistant, "").with_tool_calls(vec![
-            ToolCall::new("same", "read_file", "{}"),
-            ToolCall::new("same", "write_file", "{}"),
+            ToolCall::new("a", "read_file", "{}"),
+            ToolCall::new("b", "write_file", "{}"),
         ]);
-        let (paired, backfilled, excluded, repaired) = pair_history_tools(vec![
+        let (paired, backfilled, excluded) = pair_history_tools(vec![
             assistant,
-            Message::tool_result("same", "first"),
-            Message::tool_result("same", "second"),
+            Message::tool_result("b", "second"),
+            Message::tool_result("a", "first"),
         ]);
-        assert_eq!((backfilled, excluded, repaired), (0, 0, 1));
-        let calls = paired[0].tool_calls.as_ref().unwrap();
-        assert_ne!(calls[0].id, calls[1].id);
-        assert_eq!(paired[1].tool_call_id.as_deref(), Some(calls[0].id.as_str()));
-        assert_eq!(paired[2].tool_call_id.as_deref(), Some(calls[1].id.as_str()));
+        assert_eq!((backfilled, excluded), (0, 0));
+        assert_eq!(paired[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(paired[2].tool_call_id.as_deref(), Some("b"));
     }
 
     /// Background tools need further UI ticks, but never block one tick.

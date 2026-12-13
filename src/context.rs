@@ -5,7 +5,6 @@ use crate::api::types::{CompletionRequest, Message, Role, TokenUsage, ToolDefini
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 
 pub const OUTPUT_RESERVE: usize = 8192;
 const TOOL_RESERVE: usize = 2048;
@@ -97,54 +96,6 @@ pub fn estimate(messages: &[Message], tools: &[ToolDefinition]) -> usize {
             .sum::<usize>()
 }
 
-fn fingerprint(messages: &[Message], tools: &[ToolDefinition]) -> u64 {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    for message in messages {
-        std::mem::discriminant(&message.role).hash(&mut hash);
-        message.content.hash(&mut hash);
-        message.tool_call_id.hash(&mut hash);
-        if let Some(calls) = &message.tool_calls {
-            for call in calls {
-                (&call.id, &call.name, &call.arguments, &call.signature).hash(&mut hash);
-            }
-        }
-    }
-    for tool in tools {
-        (&tool.name, &tool.description, tool.parameters.to_string()).hash(&mut hash);
-    }
-    hash.finish()
-}
-
-#[derive(Debug, Clone)]
-pub struct UsageAnchor {
-    pub usage: TokenUsage,
-    prefix_len: usize,
-    fingerprint: u64,
-    estimate: usize,
-}
-
-impl UsageAnchor {
-    pub fn new(usage: TokenUsage, messages: &[Message], tools: &[ToolDefinition]) -> Self {
-        Self {
-            usage,
-            prefix_len: messages.len(),
-            fingerprint: fingerprint(messages, tools),
-            estimate: estimate(messages, tools),
-        }
-    }
-
-    pub fn projected(&self, messages: &[Message], tools: &[ToolDefinition]) -> Option<usize> {
-        let prefix = messages.get(..self.prefix_len)?;
-        if fingerprint(prefix, tools) != self.fingerprint {
-            return None;
-        }
-        Some(
-            (self.usage.prompt_tokens as usize)
-                .saturating_add(estimate(messages, tools).saturating_sub(self.estimate)),
-        )
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ContextReport {
     pub budget: Budget,
@@ -153,7 +104,6 @@ pub struct ContextReport {
     pub pruned: usize,
     pub kept: usize,
     pub compacted: bool,
-    pub fallback: bool,
     pub summary_usage: Option<TokenUsage>,
     pub summary_ms: u64,
 }
@@ -164,31 +114,6 @@ pub struct ContextInput {
     pub messages: Vec<Message>,
     pub boundaries: Vec<(usize, usize)>,
     pub previous: Option<CompactionState>,
-}
-
-impl ContextInput {
-    pub fn advance(&mut self, state: &CompactionState) {
-        if let Some(&(cut, _)) = self.boundaries.iter().find(|(_, raw)| *raw == state.cursor) {
-            let latest_user = self.messages.iter().rposition(|m| m.role == Role::User);
-            let positions: BTreeMap<_, _> = self
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(index, m)| {
-                    *index >= cut || m.role == Role::System || Some(*index) == latest_user
-                })
-                .enumerate()
-                .map(|(new, (old, _))| (old, new))
-                .collect();
-            self.messages = keep_tail(&self.messages, cut);
-            self.boundaries = self
-                .boundaries
-                .iter()
-                .filter_map(|(index, raw)| positions.get(index).map(|new| (*new, *raw)))
-                .collect();
-            self.previous = Some(state.clone());
-        }
-    }
 }
 
 pub struct PreparedContext {
@@ -265,6 +190,21 @@ fn with_summary(messages: &[Message], state: Option<&CompactionState>) -> Vec<Me
     projected
 }
 
+/// How much of each tool result the summary request sees.
+const TOOL_EXCERPT_BYTES: usize = 1500;
+
+/// The first `limit` bytes of `text`, cut at a character boundary.
+fn clip(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn summary_prompt(
     messages: &[Message],
     previous: Option<&CompactionState>,
@@ -277,7 +217,12 @@ fn summary_prompt(
         transcript.push('\n');
     }
     for message in messages.iter().filter(|m| m.role != Role::System) {
-        transcript.push_str(&format!("\n{:?}: {}\n", message.role, message.content));
+        let content = if message.role == Role::Tool {
+            clip(&message.content, TOOL_EXCERPT_BYTES)
+        } else {
+            &message.content
+        };
+        transcript.push_str(&format!("\n{:?}: {}\n", message.role, content));
         if let Some(calls) = &message.tool_calls {
             for call in calls {
                 transcript.push_str(&format!("Tool {}: {}\n", call.name, call.arguments));
@@ -296,20 +241,17 @@ pub async fn prepare(
     request: &CompletionRequest,
     source: &ContextInput,
     budget: Budget,
-    anchor: Option<&UsageAnchor>,
     focus: Option<&str>,
 ) -> Result<PreparedContext> {
     let mut projected = with_summary(&source.messages, source.previous.as_ref());
     let estimated = estimate(&projected, &request.tools);
-    let anchored = anchor.and_then(|anchor| anchor.projected(&projected, &request.tools));
     let mut report = ContextReport {
         budget,
-        input_tokens: estimated.max(anchored.unwrap_or(0)),
+        input_tokens: estimated,
         reported: false,
         pruned: 0,
         kept: projected.len(),
         compacted: source.previous.is_some(),
-        fallback: false,
         summary_usage: None,
         summary_ms: 0,
     };
@@ -320,8 +262,7 @@ pub async fn prepare(
             report,
         });
     }
-    let target = (budget.input / 3).saturating_mul(estimated)
-        / report.input_tokens.max(estimated).max(1);
+    let target = budget.input / 3;
     let target = if focus.is_some() {
         target.min(estimated / 2)
     } else {
@@ -332,12 +273,6 @@ pub async fn prepare(
     report.pruned = prune_tools(&mut pruned, cut);
     projected = with_summary(&pruned, source.previous.as_ref());
     report.input_tokens = estimate(&projected, &request.tools);
-    // Keep a high provider count as an extra safety gate after deterministic pruning.
-    if let Some(anchored) = anchored {
-        report.input_tokens = report
-            .input_tokens
-            .max(anchored.saturating_sub(estimated.saturating_sub(report.input_tokens)));
-    }
     if focus.is_none() && report.input_tokens <= budget.input {
         return Ok(PreparedContext {
             messages: projected,
@@ -360,8 +295,10 @@ pub async fn prepare(
     let tail = keep_tail(&source.messages, cut);
     ensure!(estimate(&tail, &request.tools).saturating_add(SUMMARY_OUTPUT) <= budget.input,
         "current task and tools exceed the context budget; shorten the current task or increase the window with /context <tokens>");
+    // Summarize the unpruned history: test outcomes and failures live in tool
+    // output, which `summary_prompt` clips to a short excerpt per result.
     let summary_messages = summary_prompt(
-        &pruned[..cut],
+        &source.messages[..cut],
         source.previous.as_ref(),
         focus.unwrap_or(""),
     );
@@ -375,29 +312,22 @@ pub async fn prepare(
             "older history exceeds the summary request budget"
         ))
     };
-    match summary {
-        Ok((summary, usage, elapsed)) => {
-            let state = CompactionState { summary, cursor: boundary.expect("checked above").1 };
-            let messages = with_summary(&tail, Some(&state));
-            report.input_tokens = estimate(&messages, &request.tools);
-            ensure!(report.input_tokens <= budget.input, "summary and current task exceed the context budget; shorten the task or increase the window with /context <tokens>");
-            report.kept = messages.len();
-            report.compacted = true;
-            report.summary_usage = usage;
-            report.summary_ms = elapsed;
-            Ok(PreparedContext { messages, compaction: Some(state), report })
-        }
-        Err(_) if focus.is_none() => {
-            // Explicitly reported fallback: no persistent cursor advances on failure.
-            let messages = with_summary(&tail, source.previous.as_ref());
-            report.input_tokens = estimate(&messages, &request.tools);
-            ensure!(report.input_tokens <= budget.input, "summary failed and recent context cannot fit; use /new or increase the window with /context <tokens>");
-            report.kept = messages.len();
-            report.fallback = true;
-            Ok(PreparedContext { messages, compaction: None, report })
-        }
-        Err(_) => anyhow::bail!("compaction failed; original history and prior summary retained. Retry /compact or use /new"),
-    }
+    // A failed summary ends the request: nothing is sent with history
+    // silently dropped, and saved history and earlier notes are unchanged.
+    let (summary, usage, elapsed) = summary.map_err(|error| {
+        anyhow::anyhow!(
+            "context summary failed ({error}); saved history and earlier notes are unchanged — try again, start /new, or raise the window with /context <tokens>"
+        )
+    })?;
+    let state = CompactionState { summary, cursor: boundary.expect("checked above").1 };
+    let messages = with_summary(&tail, Some(&state));
+    report.input_tokens = estimate(&messages, &request.tools);
+    ensure!(report.input_tokens <= budget.input, "summary and current task exceed the context budget; shorten the task or increase the window with /context <tokens>");
+    report.kept = messages.len();
+    report.compacted = true;
+    report.summary_usage = usage;
+    report.summary_ms = elapsed;
+    Ok(PreparedContext { messages, compaction: Some(state), report })
 }
 
 #[cfg(test)]
@@ -570,7 +500,6 @@ mod tests {
             &source,
             fixtures::budget(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -605,7 +534,7 @@ mod tests {
             .filter(|(_, m)| m.role == Role::User || m.tool_calls.is_some())
             .map(|(i, _)| (i, i))
             .collect();
-        let mut source = ContextInput {
+        let source = ContextInput {
             messages: messages.clone(),
             boundaries,
             previous: None,
@@ -616,7 +545,6 @@ mod tests {
             &source,
             fixtures::budget(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -625,9 +553,6 @@ mod tests {
         assert!(messages[state.cursor].tool_calls.is_some());
         assert!(prepared.messages.contains(&messages[1]));
         assert_eq!(prepared.messages.last(), messages.last());
-        source.advance(state);
-        assert!(source.messages.contains(&messages[1]));
-        assert_eq!(source.previous.as_ref(), Some(state));
         assert_eq!(captures.lock().unwrap().len(), 1);
     }
 
@@ -638,7 +563,7 @@ mod tests {
         let original = source.messages.clone();
         let request = fixtures::request(&source);
         let before = estimate(&source.messages, &request.tools);
-        let prepared = prepare(&client, &request, &source, fixtures::budget(), None, None)
+        let prepared = prepare(&client, &request, &source, fixtures::budget(), None)
             .await
             .unwrap();
         assert!(prepared.report.compacted);
@@ -663,7 +588,7 @@ mod tests {
         let source = fixtures::long_chat();
         let request = fixtures::request(&source);
         let budget = Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), None).unwrap();
-        let prepared = prepare(&client, &request, &source, budget, None, None).await.unwrap();
+        let prepared = prepare(&client, &request, &source, budget, None).await.unwrap();
         assert!(!prepared.report.compacted);
         assert_eq!(prepared.report.pruned, 0);
         assert!(captures.lock().unwrap().is_empty());
@@ -690,10 +615,37 @@ mod tests {
         let request = fixtures::request(&source);
         let budget =
             Budget::resolve("fixture", "fixture-model", &ContextConfig::default(), Some(300_000)).unwrap();
-        let prepared = prepare(&client, &request, &source, budget, None, None).await.unwrap();
+        let prepared = prepare(&client, &request, &source, budget, None).await.unwrap();
         assert!(prepared.report.compacted);
         assert!(prepared.report.input_tokens > 40_000, "kept {}", prepared.report.input_tokens);
         assert!(prepared.report.input_tokens <= budget.input);
+    }
+
+    #[tokio::test]
+    async fn the_summary_sees_old_tool_output_clipped_to_an_excerpt() {
+        let (client, captures) = fixtures::client(false, 0);
+        let mut source = fixtures::long_chat();
+        // An old tool round whose output holds a test result.
+        source.messages.insert(2, Message::new(Role::Assistant, "").with_tool_calls(vec![
+            crate::api::types::ToolCall::new("t1", "bash", "{}"),
+        ]));
+        source.messages.insert(3, Message::tool_result("t1", format!("test result: 3 failed {}", "x".repeat(5000))));
+        source.boundaries = source
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| is_turn_boundary(m))
+            .map(|(i, _)| (i, i))
+            .collect();
+        let request = fixtures::request(&source);
+        let prepared = prepare(&client, &request, &source, fixtures::budget(), None)
+            .await
+            .unwrap();
+        assert!(prepared.report.compacted);
+        let requests = captures.lock().unwrap();
+        let summary_input = &requests[0].messages[1].content;
+        assert!(summary_input.contains("test result: 3 failed"), "{summary_input}");
+        assert!(!summary_input.contains(&"x".repeat(TOOL_EXCERPT_BYTES + 1)));
     }
 
     #[tokio::test]
@@ -712,7 +664,7 @@ mod tests {
             previous: None,
         };
         let request = fixtures::request(&source);
-        let prepared = prepare(&client, &request, &source, fixtures::budget(), None, None)
+        let prepared = prepare(&client, &request, &source, fixtures::budget(), None)
             .await
             .unwrap();
         assert!(prepared.report.pruned > 0);
@@ -725,19 +677,31 @@ mod tests {
     #[tokio::test]
     async fn repeated_compaction_folds_prior_notes_once_and_advances_the_raw_cursor() {
         let (client, captures) = fixtures::client(false, 0);
-        let mut source = fixtures::long_chat();
+        let original = fixtures::long_chat();
+        let source = original.clone();
         let prepared = prepare(
             &client,
             &fixtures::request(&source),
             &source,
             fixtures::budget(),
             None,
-            None,
         )
         .await
         .unwrap();
         let first = prepared.compaction.unwrap();
-        source.advance(&first);
+        // The next request starts from the saved cursor, the way
+        // `start_context_stream` builds it (fixture indices are raw indices).
+        let cut = first.cursor;
+        let mut source = ContextInput {
+            messages: keep_tail(&original.messages, cut),
+            boundaries: original
+                .boundaries
+                .iter()
+                .filter(|(index, _)| *index >= cut)
+                .map(|(index, raw)| (index - cut + 1, *raw))
+                .collect(),
+            previous: Some(first.clone()),
+        };
         assert_eq!(
             source
                 .messages
@@ -764,7 +728,6 @@ mod tests {
             &source,
             fixtures::budget(),
             None,
-            None,
         )
         .await
         .unwrap();
@@ -780,38 +743,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn summary_failure_uses_only_a_bounded_explicit_request_fallback() {
+    async fn a_failed_summary_ends_the_request_and_changes_nothing() {
         let (client, captures) = fixtures::client(true, 0);
         let source = fixtures::long_chat();
         let original = source.messages.clone();
-        let prepared = prepare(
-            &client,
-            &fixtures::request(&source),
-            &source,
-            fixtures::budget(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(prepared.report.fallback);
-        assert!(prepared.compaction.is_none());
-        assert!(prepared.report.input_tokens <= fixtures::budget().input);
-        assert_eq!(prepared.messages.last(), source.messages.last());
+        for focus in [None, Some("tests")] {
+            let error = prepare(&client, &fixtures::request(&source), &source, fixtures::budget(), focus)
+                .await
+                .err()
+                .expect("a failed summary must not send a reduced request");
+            assert!(error.to_string().contains("context summary failed"), "{error}");
+            assert!(!error.to_string().contains("Retry /compact"));
+        }
         assert_eq!(source.messages, original);
         assert!(source.previous.is_none());
-        assert_eq!(captures.lock().unwrap().len(), 1);
-        assert!(prepare(
-            &client,
-            &fixtures::request(&source),
-            &source,
-            fixtures::budget(),
-            None,
-            Some("tests")
-        )
-        .await
-        .is_err());
-        assert_eq!(source.messages, original);
         assert_eq!(captures.lock().unwrap().len(), 2);
     }
 
@@ -827,7 +772,6 @@ mod tests {
             &source,
             fixtures::budget(),
             None,
-            None,
         )
         .await
         .err()
@@ -839,7 +783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_focus_and_reported_usage_can_trigger_compaction_below_the_estimate_threshold() {
+    async fn manual_focus_triggers_compaction_below_the_estimate_threshold() {
         let (client, captures) = fixtures::client(false, 0);
         let mut source = fixtures::long_chat();
         for message in &mut source.messages {
@@ -847,31 +791,11 @@ mod tests {
                 message.content.truncate(400);
             }
         }
-        let anchor = UsageAnchor::new(
-            TokenUsage {
-                prompt_tokens: 30000,
-                completion_tokens: 10,
-            },
-            &source.messages,
-            &[],
-        );
         let prepared = prepare(
             &client,
             &fixtures::request(&source),
             &source,
             fixtures::budget(),
-            Some(&anchor),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(prepared.compaction.is_some());
-        let prepared = prepare(
-            &client,
-            &fixtures::request(&source),
-            &source,
-            fixtures::budget(),
-            None,
             Some("preserve test failures"),
         )
         .await
@@ -902,7 +826,7 @@ mod tests {
                 .collect();
             let original = source.messages.clone();
             let request = fixtures::request(&source);
-            let prepared = prepare(&client, &request, &source, fixtures::budget(), None, None)
+            let prepared = prepare(&client, &request, &source, fixtures::budget(), None)
                 .await
                 .unwrap();
             let mut counts = Vec::new();
@@ -1019,31 +943,4 @@ mod tests {
         assert!(Budget::resolve("custom", "small", &settings, None).is_err());
     }
 
-    #[test]
-    fn usage_anchor_only_applies_to_the_identical_request_prefix_and_tools() {
-        let source = history();
-        let anchor = UsageAnchor::new(
-            TokenUsage {
-                prompt_tokens: 40000,
-                completion_tokens: 20,
-            },
-            &source,
-            &[],
-        );
-        let mut next = source.clone();
-        next.push(Message::new(Role::User, "next question"));
-        assert!(anchor.projected(&next, &[]).unwrap() > 40000);
-        next[1].content = "changed".into();
-        assert!(anchor.projected(&next, &[]).is_none());
-        assert!(anchor
-            .projected(
-                &source,
-                &[ToolDefinition {
-                    name: "new".into(),
-                    description: "changed schema".into(),
-                    parameters: serde_json::json!({}),
-                }]
-            )
-            .is_none());
-    }
 }

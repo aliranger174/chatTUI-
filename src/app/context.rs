@@ -2,7 +2,7 @@
 use super::App;
 use crate::api::client::ApiClient;
 use crate::api::types::{CompletionRequest, StreamEvent, TokenUsage};
-use crate::context::{self, Budget, CompactionState, ContextInput, ContextReport, UsageAnchor};
+use crate::context::{self, Budget, CompactionState, ContextInput, ContextReport};
 use anyhow::Result;
 use tokio::sync::mpsc::{error::TryRecvError, Receiver, Sender};
 
@@ -28,22 +28,18 @@ impl ContextIdentity {
 pub(super) struct ContextView {
     pub identity: ContextIdentity,
     pub report: ContextReport,
-    pub anchor: Option<UsageAnchor>,
-    request_anchor: UsageAnchor,
 }
 
 pub(super) struct ContextUpdate {
     identity: ContextIdentity,
     report: ContextReport,
     compaction: Option<CompactionState>,
-    anchor: UsageAnchor,
 }
 
 pub(super) struct ContextJob {
     pub request: CompletionRequest,
     pub source: ContextInput,
     pub budget: Budget,
-    pub anchor: Option<UsageAnchor>,
     pub focus: Option<String>,
     pub identity: ContextIdentity,
 }
@@ -57,32 +53,18 @@ impl ContextJob {
     ) -> Result<()> {
         let Self {
             mut request,
-            mut source,
+            source,
             budget,
-            anchor,
             focus,
             identity,
         } = self;
-        let prepared = context::prepare(
-            &client,
-            &request,
-            &source,
-            budget,
-            anchor.as_ref(),
-            focus.as_deref(),
-        )
-        .await?;
-        if let Some(state) = &prepared.compaction {
-            source.advance(state);
-        }
-        let request_anchor =
-            UsageAnchor::new(TokenUsage::default(), &prepared.messages, &request.tools);
+        let prepared =
+            context::prepare(&client, &request, &source, budget, focus.as_deref()).await?;
         updates
             .send(ContextUpdate {
                 identity: identity.clone(),
                 report: prepared.report,
                 compaction: prepared.compaction,
-                anchor: request_anchor,
             })
             .await?;
         request.messages = prepared.messages;
@@ -102,15 +84,12 @@ impl ContextJob {
                     .await;
                 // A typed context error is emitted only before answer/tool output.
                 let prepared =
-                    context::prepare(&client, &request, &source, budget, None, Some("")).await?;
-                let request_anchor =
-                    UsageAnchor::new(TokenUsage::default(), &prepared.messages, &request.tools);
+                    context::prepare(&client, &request, &source, budget, Some("")).await?;
                 updates
                     .send(ContextUpdate {
                         identity,
                         report: prepared.report,
                         compaction: prepared.compaction,
-                        anchor: request_anchor,
                     })
                     .await?;
                 request.messages = prepared.messages;
@@ -191,14 +170,9 @@ impl App {
                     if update.report.pruned > 0 {
                         self.push_notice(format!("omitted {} old tool-result bodies from API context; saved history retained", update.report.pruned));
                     }
-                    if update.report.fallback {
-                        self.push_notice("context summary unavailable; using a bounded recent-history request; prior summary and saved history retained".into());
-                    }
                     self.context_view = Some(ContextView {
                         identity: update.identity,
                         report: update.report,
-                        anchor: None,
-                        request_anchor: update.anchor,
                     });
                     self.context_preparing = false;
                 }
@@ -218,8 +192,8 @@ impl App {
             .as_mut()
             .filter(|view| view.identity == identity)
         {
-            view.request_anchor.usage = usage;
-            view.anchor = Some(view.request_anchor.clone());
+            // Shown in the footer; the next request is still budgeted from
+            // its own estimate.
             view.report.input_tokens = usage.prompt_tokens as usize;
             view.report.reported = true;
         }
@@ -249,8 +223,6 @@ impl App {
         let assumed = if budget.assumed { " assumed" } else { "" };
         let status = if self.context_preparing {
             " · preparing"
-        } else if view.is_some_and(|view| view.report.fallback) {
-            " · recent fallback"
         } else if self.sessions.current().compaction.is_some()
             || view.is_some_and(|view| view.report.compacted)
         {
@@ -315,7 +287,6 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("chat-tui-context-report-{}", std::process::id()));
         app.config.config_path = Some(root.join("config.json"));
-        let request_anchor = UsageAnchor::new(TokenUsage::default(), &source.messages, &[]);
         app.context_view = Some(ContextView {
             identity: ContextIdentity::new(&app),
             report: ContextReport {
@@ -325,19 +296,15 @@ mod tests {
                 pruned: 0,
                 kept: source.messages.len(),
                 compacted: false,
-                fallback: false,
                 summary_usage: None,
                 summary_ms: 0,
             },
-            anchor: Some(request_anchor.clone()),
-            request_anchor,
         });
         app.set_composer_text("/context 65536".into());
         app.submit();
         let indicator = app.context_indicator();
         assert!(indicator.contains("16384 reported/65536"));
         assert!(indicator.contains("25%"));
-        assert!(app.context_view.as_ref().unwrap().anchor.is_some());
         assert!(!indicator.contains("assumed"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -355,7 +322,6 @@ mod tests {
             request: fixtures::request(&source),
             source,
             budget: fixtures::budget(),
-            anchor: None,
             focus: None,
             identity: ContextIdentity::new(&app),
         }
@@ -376,7 +342,6 @@ mod tests {
         assert_eq!(saved.last().unwrap().content, "fixture answer");
         assert!(app.context_indicator().contains("reported"));
         assert!(app.context_indicator().contains("compacted"));
-        assert!(app.context_view.as_ref().unwrap().anchor.is_some());
         assert!(!app.streaming);
         assert!(!app.context_preparing);
         assert_eq!(captures.lock().unwrap().len(), 2);
@@ -394,7 +359,6 @@ mod tests {
             request: fixtures::request(&source),
             source,
             budget: fixtures::budget(),
-            anchor: None,
             focus: Some("preserve errors".into()),
             identity: ContextIdentity::new(&app),
         }
@@ -430,8 +394,7 @@ mod tests {
                 request: fixtures::request(&source),
                 source,
                 budget: fixtures::budget(),
-                anchor: None,
-                focus: None,
+                    focus: None,
                 identity: ContextIdentity::new(&app),
             }
             .run(client, update_tx, event_tx)
@@ -456,37 +419,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_context_summary_leaves_saved_state_untouched_and_reports_the_recent_fallback() {
+    async fn a_failed_context_summary_ends_the_request_and_leaves_saved_state_untouched() {
         let source = fixtures::long_chat();
         let mut app = app_with_source(&source);
         let original_len = app.sessions.current().messages.len();
-        let (client, _) = fixtures::client(true, 0);
+        let (client, captures) = fixtures::client(true, 0);
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(4);
-        let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
-        ContextJob {
+        let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+        let result = ContextJob {
             request: fixtures::request(&source),
             source,
             budget: fixtures::budget(),
-            anchor: None,
             focus: None,
             identity: ContextIdentity::new(&app),
         }
         .run(client, update_tx, event_tx)
-        .await
-        .unwrap();
+        .await;
+        assert!(result.unwrap_err().to_string().contains("context summary failed"));
+        // Only the failed summary call was made; no chat request followed.
+        assert_eq!(captures.lock().unwrap().len(), 1);
         app.context_updates = Some(update_rx);
-        app.tokens = Some(event_rx);
-        app.streaming = true;
-        app.receive_token().await;
+        app.receive_context_updates();
         assert!(app.sessions.current().compaction.is_none());
-        assert_eq!(app.sessions.current().messages.len(), original_len + 1);
-        assert!(app.context_indicator().contains("recent fallback"));
-        assert!(app.cells.iter().any(
-            |cell| matches!(cell, Cell::Notice(text) if text.contains("bounded recent-history"))
-        ));
-        assert!(!app.cells.iter().any(
-            |cell| matches!(cell, Cell::Assistant(text) if text.contains("partial, unusable"))
-        ));
+        assert_eq!(app.sessions.current().messages.len(), original_len);
     }
 
     #[tokio::test]
@@ -501,8 +456,7 @@ mod tests {
                 request: fixtures::request(&source),
                 source,
                 budget: fixtures::budget(),
-                anchor: None,
-                focus: Some("".into()),
+                    focus: Some("".into()),
                 identity: ContextIdentity::new(&app),
             }
             .run(client, update_tx, event_tx)
@@ -576,8 +530,7 @@ mod tests {
                 request,
                 source,
                 budget: fixtures::budget(),
-                anchor: None,
-                focus: None,
+                    focus: None,
                 identity,
             }
             .run(client, update_tx, event_tx)
