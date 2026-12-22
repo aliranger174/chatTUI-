@@ -5,6 +5,20 @@
 use crate::app::models::ModelCatalog;
 use crate::app::{App, Overlay};
 
+pub(crate) fn display_endpoint(endpoint: &str) -> String {
+    let Ok(mut url) = url::Url::parse(endpoint) else {
+        return "(invalid endpoint)".into();
+    };
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return "(invalid endpoint)".into();
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 impl App {
     pub fn current_provider_index(&self) -> usize {
         self.config
@@ -58,23 +72,22 @@ impl App {
         // Invalidate cached model list from previous provider
         self.models = ModelCatalog::default();
         self.models_rx = None;
-        self.models_fetch_auto = false;
-        // Custom providers resolve their default model against the endpoint's
-        // live model list in the background (free models first). Silent
-        // no-op without a key or when the provider pins an explicit model.
-        self.request_available_default();
 
-        if self.config.api_key.is_some() {
-            self.push_notice(format!(
-                "switched provider to {} ({}) · model set to {}",
-                provider.name, provider.base_url, self.config.model
-            ));
+        let status = if self.config.requires_api_key() && self.config.api_key.is_none() {
+            format!(
+                "no API key — set {} in config.json or env",
+                provider.env_key
+            )
+        } else if self.config.model.trim().is_empty() {
+            "choose a model with /model or /model <id>".into()
         } else {
-            self.push_notice(format!(
-                "switched provider to {} ({}) — warning: no API key (set {} in config.json or env)",
-                provider.name, provider.base_url, provider.env_key
-            ));
-        }
+            format!("model set to {}", self.config.model)
+        };
+        self.push_notice(format!(
+            "switched provider to {} ({}) · {status}",
+            provider.name,
+            display_endpoint(&self.config.base_url)
+        ));
     }
 
     pub fn active_provider_name(&self) -> String {
@@ -114,6 +127,7 @@ mod tests {
     fn switching_to_a_custom_provider_uses_its_endpoint() {
         let mut app = test_app();
         app.config.custom_providers.push(CustomProvider {
+            protocol: Default::default(),
             id: "acme".into(),
             name: Some("Acme".into()),
             base_url: "https://api.acme.example/v1".into(),
@@ -131,5 +145,27 @@ mod tests {
         app.set_active_provider("zeta");
         assert_eq!(app.config.provider, "acme");
         assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
+    }
+
+    #[test]
+    fn switching_provider_notice_hides_endpoint_query_credentials() {
+        let mut app = test_app();
+        app.config.custom_providers.push(CustomProvider {
+            protocol: Default::default(),
+            id: "private-gateway".into(),
+            name: Some("Private gateway".into()),
+            base_url: "https://api.example.test/proxy/v1?token=secret".into(),
+            api_key: Some("fixture".into()),
+            model: Some("fixture-model".into()),
+        });
+
+        app.set_active_provider("private-gateway");
+
+        let Cell::Notice(notice) = app.cells.last().unwrap() else {
+            panic!("expected notice")
+        };
+        assert!(notice.contains("api.example.test/proxy/v1"));
+        assert!(!notice.contains("token"));
+        assert!(!notice.contains("secret"));
     }
 }

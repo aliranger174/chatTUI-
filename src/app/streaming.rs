@@ -2,9 +2,9 @@
 //! token events frame by frame, and reporting elapsed time while it runs.
 //! Now with agent loop for tool calling.
 
+use crate::api::error::TruncatedTools;
 use crate::api::types::{
-    Message, Role, StreamEvent, ToolCall, ToolDefinition, MAX_RESPONSE_TEXT_BYTES,
-    MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN, MAX_REQUEST_BYTES,
+    tool_arguments_fit, Message, Role, StreamEvent, ToolCall, MAX_RESPONSE_TEXT_BYTES,
 };
 use crate::app::{
     App, RetryView, ToolRound, AGENT_CONSECUTIVE_FAILURE_LIMIT, AGENT_STAGNATION_LIMIT,
@@ -79,8 +79,14 @@ impl App {
         self.start_context_stream(None)
     }
 
-    pub(crate) fn start_context_stream(&mut self, focus: Option<String>) -> Result<()> {
-        if self.config.api_key.is_none() {
+    pub(super) fn check_api_key(&self) -> Result<()> {
+        if self
+            .config
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+            && self.config.requires_api_key()
+        {
             let env_key = self
                 .config
                 .find_provider(&self.config.provider)
@@ -90,6 +96,15 @@ impl App {
                 "{env_key} is not configured — set it in config.json or the environment"
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn start_context_stream(&mut self, focus: Option<String>) -> Result<()> {
+        self.check_api_key()?;
+        anyhow::ensure!(
+            !self.config.model.trim().is_empty(),
+            "choose a model with /model or /model <id>"
+        );
         let (tx, rx) = mpsc::channel(64);
         let previous = self.sessions.current().compaction.clone().filter(|state| {
             self.sessions
@@ -124,6 +139,7 @@ impl App {
                 msg = msg.with_tool_call_id(id.clone());
             }
             if let Some(tcs) = &m.tool_calls {
+                let repairs_before = repaired_args;
                 // History integrity: tool-call arguments must be valid JSON
                 // before they are replayed. A truncated call (a stream cut
                 // mid-arguments) would otherwise poison this request and
@@ -131,27 +147,34 @@ impl App {
                 let tool_calls: Vec<crate::api::types::ToolCall> = tcs
                     .iter()
                     .map(|tc| {
-                        let arguments =
-                            if tc.arguments.len() <= MAX_TOOL_ARGUMENT_BYTES
-                                && serde_json::from_str::<serde_json::Value>(&tc.arguments).is_ok() {
-                                tc.arguments.clone()
-                            } else {
-                                repaired_args += 1;
-                                "{}".to_string()
-                            };
+                        let arguments = if tool_arguments_fit(&tc.name, tc.arguments.len())
+                            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                                &tc.arguments,
+                            )
+                            .is_ok()
+                        {
+                            tc.arguments.clone()
+                        } else {
+                            repaired_args += 1;
+                            "{}".to_string()
+                        };
                         let mut call = crate::api::types::ToolCall::new(
                             tc.id.clone(),
                             tc.name.clone(),
                             arguments,
                         );
-                        // Provider reasoning signatures (Gemini) must survive
-                        // replay verbatim, or the turn is rejected with 400.
-                        if let Some(signature) = tc.signature.clone() {
+                        if let Some(signature) =
+                            m.replay_signature(tc, &self.config.provider, &self.config.model)
+                        {
                             call = call.with_signature(signature);
                         }
                         call
                     })
                     .collect();
+                anyhow::ensure!(
+                    repairs_before == repaired_args || tool_calls.iter().all(|c| c.signature.is_none()),
+                    "cannot repair invalid arguments in a signed tool batch — start a new exchange with /new"
+                );
                 msg = msg.with_tool_calls(tool_calls);
             }
             messages.push(msg);
@@ -212,15 +235,7 @@ impl App {
         let reasoning_effort = self.config.reasoning_effort;
         let client = self.config.api_client();
 
-        let tool_defs: Vec<ToolDefinition> = self
-            .available_tools()
-            .into_iter()
-            .map(|t| ToolDefinition {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-            })
-            .collect();
+        let tool_defs = self.available_tools();
 
         let budget = crate::context::Budget::resolve(
             &self.config.provider,
@@ -249,32 +264,25 @@ impl App {
             .zip(raw_turns)
             .collect();
         let source = crate::context::ContextInput {
-            messages: messages.clone(),
+            messages,
             boundaries,
             previous,
         };
         let identity = super::context::ContextIdentity::new(self);
-        let request = crate::api::types::CompletionRequest::new(messages, model, temperature)
+        let request = crate::api::types::CompletionRequest::new(Vec::new(), model, temperature)
             .with_reasoning_effort(reasoning_effort)
             .with_tools(tool_defs);
         let (context_tx, context_rx) = mpsc::channel(4);
         self.context_updates = Some(context_rx);
         self.context_preparing = true;
-        let task = tokio::spawn(async move {
-            if let Err(error) = (super::context::ContextJob {
-                request,
-                source,
-                budget,
-                focus,
-                identity,
-            })
-            .run(client, context_tx, tx.clone())
-            .await
-            {
-                let _ = tx.send(StreamEvent::Error(error.to_string())).await;
-            }
-        });
-        self.stream_task = Some(task);
+        let job = super::context::ContextJob {
+            request,
+            source,
+            budget,
+            focus,
+            identity,
+        };
+        self.stream_task = Some(tokio::spawn(job.run(client, context_tx, tx)));
         self.tokens = Some(rx);
         self.streaming = true;
         self.stream_started = Some(Instant::now());
@@ -296,10 +304,6 @@ impl App {
         };
         loop {
             match rx.try_recv() {
-                Ok(StreamEvent::Usage(usage)) => {
-                    self.receive_context_updates();
-                    self.record_context_usage(usage);
-                }
                 Ok(StreamEvent::Delta(token)) => {
                     if !self.accept_output(&token) {
                         return;
@@ -313,39 +317,6 @@ impl App {
                     }
                     self.reasoning.push_str(&token);
                     self.track_reasoning_time();
-                }
-                Ok(StreamEvent::ToolCall(tc)) => {
-                    self.retry_state = None;
-                    // Detect truncated tool calls at ingestion: arguments
-                    // that do not parse were cut mid-stream. Record the id
-                    // so execution returns an explicit error and the stored
-                    // record keeps replayable JSON.
-                    let existing_bytes: usize = self.pending_tool_calls.iter()
-                        .map(|call| call.id.len() + call.name.len() + call.arguments.len()
-                            + call.signature.as_ref().map_or(0, String::len)).sum();
-                    if self.pending_tool_calls.len() >= MAX_TOOL_CALLS_PER_TURN
-                        || existing_bytes.saturating_add(tc.id.len())
-                            .saturating_add(tc.name.len()).saturating_add(tc.arguments.len())
-                            .saturating_add(tc.signature.as_ref().map_or(0, String::len)) > MAX_REQUEST_BYTES
-                        || tc.arguments.len() > MAX_TOOL_ARGUMENT_BYTES
-                        || tc.id.is_empty() || tc.id.len() > 256 || tc.name.len() > 256
-                        || tc.signature.as_ref().is_some_and(|signature| signature.len() > MAX_TOOL_ARGUMENT_BYTES)
-                        || self.pending_tool_calls.iter().any(|previous| previous.id == tc.id)
-                    {
-                        if let Some(task) = self.stream_task.take() {
-                            task.abort();
-                        }
-                        self.tokens = None;
-                        self.pending_tool_calls.clear();
-                        self.truncated_tool_calls.clear();
-                        self.finish_run();
-                        self.push_error("invalid, duplicate or oversized tool call — none were executed".into());
-                        return;
-                    }
-                    if serde_json::from_str::<serde_json::Value>(&tc.arguments).is_err() {
-                        self.truncated_tool_calls.insert(tc.id.clone());
-                    }
-                    self.pending_tool_calls.push(tc);
                 }
                 Ok(StreamEvent::Notice(message)) => {
                     self.push_notice(message);
@@ -366,56 +337,60 @@ impl App {
                         reason,
                     });
                 }
-                Ok(StreamEvent::Error(error)) => {
-                    self.fail_stream(error);
-                    return;
-                }
                 Err(TryRecvError::Empty) => {
                     self.tokens = Some(rx);
                     return;
                 }
-                Err(TryRecvError::Disconnected) => {
-                    // The stream task owns the sender, so a closed channel
-                    // means it is ending. Check how it ended: a crash must
-                    // not look like a clean, empty answer.
-                    if let Some(task) = self.stream_task.take() {
-                        if !task.is_finished() {
-                            self.stream_task = Some(task);
-                            self.tokens = Some(rx);
-                            return;
-                        }
-                        if task.await.is_err_and(|error| error.is_panic()) {
-                            self.fail_stream("the request stopped unexpectedly (internal error)".into());
-                            return;
-                        }
-                    }
-                    break;
-                }
+                Err(TryRecvError::Disconnected) => break,
             }
         }
 
+        // Progress can end before the task publishes its result. Wait for a
+        // later tick so the terminal stays responsive until the task exits.
+        let Some(task) = self.stream_task.take() else {
+            self.fail_stream("the request ended without a result".into());
+            return;
+        };
+        if !task.is_finished() {
+            self.stream_task = Some(task);
+            self.tokens = Some(rx);
+            return;
+        }
+        let (pending, usage, truncated) = match task.await {
+            Ok(Ok(turn)) => (turn.calls, turn.usage, false),
+            Ok(Err(error)) => match error.downcast::<TruncatedTools>() {
+                Ok(TruncatedTools(calls)) => {
+                    let placeholders = calls
+                        .into_iter()
+                        .map(|(id, name)| ToolCall::new(id, name, "{}"))
+                        .collect();
+                    (placeholders, None, true)
+                }
+                Err(error) => {
+                    self.fail_stream(error.to_string());
+                    return;
+                }
+            },
+            Err(_) => {
+                self.fail_stream("the request stopped unexpectedly (internal error)".into());
+                return;
+            }
+        };
         self.receive_context_updates();
         self.context_preparing = false;
-        // The stream ended cleanly; drop any leftover retry indicator.
         self.retry_state = None;
+        if let Some(usage) = usage {
+            self.record_context_usage(usage);
+        }
 
-        // Stream finished - check for agent loop
-        if self.streaming && !self.pending_tool_calls.is_empty() {
-            // Save assistant message with tool calls
+        if self.streaming && !pending.is_empty() {
             let (reasoning, reasoning_secs, response_text) = self.take_output();
-            let pending = std::mem::take(&mut self.pending_tool_calls);
             let tool_records: Vec<ToolCallRecord> = pending
                 .iter()
                 .map(|tc| ToolCallRecord {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
-                    // Truncated arguments are stored as "{}" so the saved
-                    // history never carries unparseable JSON.
-                    arguments: if self.truncated_tool_calls.contains(&tc.id) {
-                        "{}".to_string()
-                    } else {
-                        tc.arguments.clone()
-                    },
+                    arguments: tc.arguments.clone(),
                     signature: tc.signature.clone(),
                 })
                 .collect();
@@ -424,9 +399,14 @@ impl App {
             for tc in &pending {
                 self.push_tool_call(tc);
             }
-            let saved = self
-                .sessions
-                .add_assistant_with_tools(response_text, reasoning, reasoning_secs, tool_records);
+            let saved = self.sessions.add_assistant_with_tools(
+                response_text,
+                reasoning,
+                reasoning_secs,
+                tool_records,
+                &self.config.provider,
+                &self.config.model,
+            );
             if !self.report_save(saved) {
                 // Never perform a side effect when we cannot first record
                 // the model's intent for crash-safe history replay.
@@ -438,6 +418,24 @@ impl App {
                 }
                 self.push_error("tools not run because the conversation could not be saved".into());
                 self.finish_run();
+                return;
+            }
+
+            // Placeholders are for replay only. Keep them out of the execution queue.
+            if truncated {
+                let mut failures = 0;
+                let mut saved = true;
+                for call in &pending {
+                    let error = anyhow::anyhow!(
+                        "tool response was truncated or unconfirmed — no tools in this batch ran. Send complete tool calls to continue."
+                    );
+                    saved &= self.record_tool_outcome(&call.id, Err(error), &mut failures);
+                }
+                if saved {
+                    self.finish_tool_round(&pending, failures);
+                } else {
+                    self.finish_run();
+                }
                 return;
             }
 
@@ -477,8 +475,6 @@ impl App {
             task.abort();
         }
         self.tokens = None;
-        self.pending_tool_calls.clear();
-        self.truncated_tool_calls.clear();
         self.finish_run();
         self.push_error("response exceeded the size limit; stopped before using any tool calls".into());
         false
@@ -492,8 +488,6 @@ impl App {
         self.finish_partial();
         self.streaming = false;
         self.stream_started = None;
-        self.pending_tool_calls.clear();
-        self.truncated_tool_calls.clear();
         self.reset_agent_health();
         self.push_error(error);
     }
@@ -607,32 +601,27 @@ impl App {
                     let saved = self.sessions.add_tool_result(call.id.clone(), note, true);
                     self.report_save(saved);
                 }
-                self.truncated_tool_calls.clear();
                 self.push_notice("agent stopped before running the remaining tool calls".into());
                 self.finish_run();
                 return;
             }
             if round.next == round.calls.len() {
-                self.finish_tool_round(&round);
+                self.finish_tool_round(&round.calls, round.failures);
                 return;
             }
 
-            let call = round.calls[round.next].clone();
+            let call = &round.calls[round.next];
             let answer = round.answer.take();
-            let outcome = if self.truncated_tool_calls.contains(&call.id) {
-                Some(Err(anyhow::anyhow!(
-                    "tool call arguments arrived truncated (the stream was cut mid-call) — retry with smaller edits"
-                )))
-            } else if let Err(error) = self.preflight_call(&call) {
+            let outcome = if let Err(error) = self.preflight_call(call) {
                 Some(Err(error))
-            } else if self.needs_approval(&call) {
+            } else if self.needs_approval(call) {
                 match answer {
                     Some(false) => Some(Err(anyhow::anyhow!(
                         "the user declined to approve this {} call, so it was not run — do not repeat it as-is; ask the user how to proceed",
                         call.name
                     ))),
                     Some(true) => {
-                        self.start_tool_task(round, call, true);
+                        self.start_tool_task(round, true);
                         return;
                     }
                     None => {
@@ -641,7 +630,7 @@ impl App {
                     }
                 }
             } else {
-                self.start_tool_task(round, call, false);
+                self.start_tool_task(round, false);
                 return;
             };
             if let Some(outcome) = outcome {
@@ -654,7 +643,8 @@ impl App {
         }
     }
 
-    fn start_tool_task(&mut self, mut round: ToolRound, call: ToolCall, approved: bool) {
+    fn start_tool_task(&mut self, mut round: ToolRound, approved: bool) {
+        let call = round.calls[round.next].clone();
         let sandbox = self.sandbox.clone();
         let cancel = round.cancel.clone();
         round.in_flight = Some(tokio::spawn(async move {
@@ -671,37 +661,37 @@ impl App {
         *failures += usize::from(is_error);
         self.push_tool_result(id.to_string(), content.clone(), is_error);
         let saved = self.sessions.add_tool_result(id.to_string(), content, is_error);
-        let persisted = self.report_save(saved);
-        self.truncated_tool_calls.remove(id);
-        persisted
+        self.report_save(saved)
     }
 
-    /// Every call of the round has run: decide whether the agent loop may
-    /// continue.
-    fn finish_tool_round(&mut self, round: &ToolRound) {
+    /// All calls have results. Decide whether the agent loop may continue.
+    fn finish_tool_round(&mut self, calls: &[ToolCall], failures: usize) {
         // -- Agent health guards: decide whether the loop may continue.
         // Progress, not a step counter, decides: a healthy run keeps
         // going; these guards stop the specific broken patterns.
 
         // Stagnation: fingerprint the round (sorted name+arguments) and
         // count identical failing rounds in a row.
-        let mut keys: Vec<String> = round
-            .calls
-            .iter()
-            .map(|tc| format!("{}\u{0}{}", tc.name, tc.arguments))
-            .collect();
-        keys.sort();
-        let round_key = keys.join("\u{1f}");
-        let round_failed = round.failures > 0;
-        if round_failed && self.agent_last_round_key.as_deref() == Some(round_key.as_str()) {
-            self.agent_repeat_failures += 1;
+        if failures == 0 {
+            self.agent_last_round_key = None;
+            self.agent_repeat_failures = 0;
         } else {
-            self.agent_repeat_failures = usize::from(round_failed);
+            let mut keys: Vec<String> = calls
+                .iter()
+                .map(|tc| format!("{}\u{0}{}", tc.name, tc.arguments))
+                .collect();
+            keys.sort_unstable();
+            let key = keys.join("\u{1f}");
+            if self.agent_last_round_key.as_ref() == Some(&key) {
+                self.agent_repeat_failures += 1;
+            } else {
+                self.agent_repeat_failures = 1;
+            }
+            self.agent_last_round_key = Some(key);
         }
-        self.agent_last_round_key = Some(round_key);
 
         // Consecutive rounds where every tool errored.
-        if round.failures == round.calls.len() {
+        if failures == calls.len() {
             self.agent_consecutive_failures += 1;
         } else {
             self.agent_consecutive_failures = 0;
@@ -737,8 +727,6 @@ impl App {
         self.stream_started = None;
         self.finish_partial();
         self.reset_agent_health();
-        self.pending_tool_calls.clear();
-        self.truncated_tool_calls.clear();
     }
 }
 
@@ -794,7 +782,7 @@ fn pair_history_tools(messages: Vec<Message>) -> (Vec<Message>, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::types::ToolCall;
+    use crate::api::types::{CompletedTurn, ToolCall};
     use crate::app::{App, Cell};
     use crate::config::Config;
     use crate::sandbox::permissions::PermissionMode;
@@ -818,27 +806,16 @@ mod tests {
         app
     }
 
-    fn tool_call_event(id: &str, name: &str, arguments: &str) -> StreamEvent {
-        StreamEvent::ToolCall(ToolCall::new(id, name, arguments))
-    }
-
-    /// Feed one completed stream containing `events` into the app, in place
-    /// of any real request an earlier round started.
-    fn feed(app: &mut App, events: Vec<StreamEvent>) {
-        if let Some(task) = app.stream_task.take() {
-            task.abort();
-        }
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        for event in events {
-            tx.try_send(event).unwrap();
-        }
-        drop(tx);
+    async fn feed(app: &mut App, calls: Vec<ToolCall>) {
+        let (_, rx) = mpsc::channel(1);
         app.streaming = true;
         app.tokens = Some(rx);
+        app.set_stream_result(Ok(CompletedTurn { calls, usage: None }))
+            .await;
     }
 
-    #[test]
-    fn stream_notices_become_transcript_rows() {
+    #[tokio::test]
+    async fn stream_notices_become_transcript_rows() {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tx.try_send(StreamEvent::Notice("switching to b/2".into()))
             .unwrap();
@@ -846,17 +823,14 @@ mod tests {
         let mut app = test_app();
         app.streaming = true;
         app.tokens = Some(rx);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(app.receive_token());
+        app.receive_token().await;
         assert_eq!(app.response, "hel");
         assert_eq!(app.cells.len(), 1);
         assert!(matches!(app.cells.last(), Some(Cell::Notice(_))));
 
-        // Dropping the sender ends the stream and commits the partial answer.
         drop(tx);
-        runtime.block_on(app.receive_token());
+        app.set_stream_result(Ok(CompletedTurn::default())).await;
+        app.receive_token().await;
         assert!(!app.streaming);
         assert_eq!(app.cells.len(), 2);
         assert!(matches!(app.cells[0], Cell::Notice(_)));
@@ -867,11 +841,18 @@ mod tests {
     async fn stream_end_preserves_reasoning_only_output() {
         for failed in [false, true] {
             let mut app = test_app();
-            let mut events = vec![StreamEvent::Reasoning("saved reasoning".into())];
-            if failed {
-                events.push(StreamEvent::Error("generation failed".into()));
-            }
-            feed(&mut app, events);
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(StreamEvent::Reasoning("saved reasoning".into()))
+                .unwrap();
+            drop(tx);
+            app.streaming = true;
+            app.tokens = Some(rx);
+            let result = if failed {
+                Err(anyhow::anyhow!("generation failed"))
+            } else {
+                Ok(CompletedTurn::default())
+            };
+            app.set_stream_result(result).await;
             app.receive_token().await;
 
             assert!(!app.streaming);
@@ -1043,8 +1024,8 @@ mod tests {
         app.sandbox.config.permission_mode = PermissionMode::FullAuto;
         app.agent_mode = false;
         assert!(app.available_tools().is_empty());
-        let calls = vec![StreamEvent::ToolCall(call.clone())];
-        feed(&mut app, calls);
+        let calls = vec![call.clone()];
+        feed(&mut app, calls).await;
         settle(&mut app).await;
         assert!(app
             .sessions
@@ -1072,10 +1053,11 @@ mod tests {
         feed(
             &mut app,
             vec![
-                tool_call_event("w1", "fetch_url", args),
-                tool_call_event("w2", "fetch_url", args),
+                ToolCall::new("w1", "fetch_url", args),
+                ToolCall::new("w2", "fetch_url", args),
             ],
-        );
+        )
+        .await;
         settle(&mut app).await;
         assert_eq!(app.approval_request().unwrap().id, "w1");
         assert!(saved_tool_result_ids(&app).is_empty());
@@ -1100,12 +1082,13 @@ mod tests {
         app.submit();
         feed(
             &mut app,
-            vec![tool_call_event(
+            vec![ToolCall::new(
                 "w1",
                 "fetch_url",
                 r#"{"url":"https://docs.rs/"}"#,
             )],
-        );
+        )
+        .await;
         settle(&mut app).await;
         // Stand in for an approved, stalled HTTPS request; no real DNS or API key.
         app.tool_round.as_mut().unwrap().in_flight = Some(tokio::spawn(std::future::pending()));
@@ -1127,12 +1110,24 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         app.tokens = Some(rx);
         app.streaming = true;
-        tx.send(tool_call_event("c1", "list_files", "{}"))
-            .await.unwrap();
-        app.receive_token().await;
-        assert_eq!(app.pending_tool_calls.len(), 1);
-        assert!(app.cells.iter().all(|cell| !matches!(cell, Cell::ToolResult { .. })));
+        tx.try_send(StreamEvent::Delta("starting".into())).unwrap();
         drop(tx);
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        app.stream_task = Some(tokio::spawn(async move {
+            wait.await.unwrap();
+            Ok(CompletedTurn {
+                calls: vec![ToolCall::new("c1", "list_files", "{}")],
+                usage: None,
+            })
+        }));
+        app.receive_token().await;
+        assert_eq!(app.response, "starting");
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(app.tool_round.is_none());
+        finish.send(()).unwrap();
+        while !app.stream_task.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
         settle(&mut app).await;
         assert_eq!(saved_tool_result_ids(&app), vec!["c1"]);
     }
@@ -1143,7 +1138,11 @@ mod tests {
         let mut app = agent_app("shell-interrupt");
         app.sandbox.config.permission_mode = PermissionMode::FullAuto;
         app.sandbox.config.shell_timeout = Duration::from_secs(3);
-        feed(&mut app, vec![tool_call_event("c1", "bash", r#"{"command":"sleep 30"}"#)]);
+        feed(
+            &mut app,
+            vec![ToolCall::new("c1", "bash", r#"{"command":"sleep 30"}"#)],
+        )
+        .await;
         app.receive_token().await; // schedules work, does not await sleep
         assert!(app.streaming);
         app.interrupt();
@@ -1161,7 +1160,7 @@ mod tests {
     #[tokio::test]
     async fn tool_rounds_execute_and_stop_predictably_when_restart_fails() {
         let mut app = agent_app("restart-fail");
-        feed(&mut app, vec![tool_call_event("c1", "list_files", "{}")]);
+        feed(&mut app, vec![ToolCall::new("c1", "list_files", "{}")]).await;
         settle(&mut app).await;
 
         // The tool actually ran.
@@ -1185,9 +1184,10 @@ mod tests {
         // round. Identical SUCCEEDING rounds must not trip the stagnation
         // guard, and nothing stops a healthy run after a fixed count (the
         // old ceiling was 50).
-        let mut config: Config =
-            serde_json::from_str(r#"{"provider":"openai","base_url":"http://127.0.0.1:9/v1"}"#)
-                .unwrap();
+        let mut config: Config = serde_json::from_str(
+            r#"{"provider":"openai","model":"test","base_url":"http://127.0.0.1:9/v1"}"#,
+        )
+        .unwrap();
         config.api_key = Some("test-key".into()); // runtime-only field
         let mut app = App::new(config, SessionManager::for_tests());
         let dir = std::env::temp_dir().join(format!("chatTUI_loop_many_{}", std::process::id()));
@@ -1199,10 +1199,12 @@ mod tests {
         for round in 0..60 {
             feed(
                 &mut app,
-                vec![tool_call_event(&format!("c{round}"), "list_files", "{}")],
-            );
+                vec![ToolCall::new(format!("c{round}"), "list_files", "{}")],
+            )
+            .await;
             settle(&mut app).await;
             assert!(app.streaming, "agent stopped after {} healthy rounds", round + 1);
+            assert!(app.agent_last_round_key.is_none());
         }
         assert!(!app.cells.iter().any(|c| matches!(
             c,
@@ -1217,8 +1219,9 @@ mod tests {
         app.sandbox.config.permission_mode = PermissionMode::ReadOnly;
         feed(
             &mut app,
-            vec![tool_call_event("c1", "bash", r#"{"command":"echo hi"}"#)],
-        );
+            vec![ToolCall::new("c1", "bash", r#"{"command":"echo hi"}"#)],
+        )
+        .await;
         settle(&mut app).await;
         assert!(app.cells.iter().any(|c| matches!(
             c,
@@ -1228,34 +1231,151 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_tool_arguments_become_an_explicit_tool_error() {
-        let mut app = agent_app("truncated");
-        // Unterminated JSON — a tool call whose stream was cut mid-arguments.
-        feed(
-            &mut app,
-            vec![StreamEvent::ToolCall(ToolCall::new(
-                "c1",
-                "edit_file",
-                r#"{"new_string": "#,
-            ))],
-        );
-        settle(&mut app).await;
+    async fn truncated_second_call_rejects_both_and_continues_with_error_results() {
+        let mut app = guarded_agent_app("rejected-batch");
+        app.sandbox.config.permission_mode = PermissionMode::FullAuto;
+        app.manual_approval = true;
+        let response = serde_json::json!({"choices":[{
+            "delta":{"content":"starting", "tool_calls":[
+                {"id":"c1","index":0,"type":"function","function":{
+                    "name":"write_file","arguments":r#"{"path":"first","content":"unexpected"}"#
+                }},
+                {"id":"c2","index":1,"type":"function","function":{
+                    "name":"read_file","arguments":r#"{"path":"#
+                }}
+            ]},
+            "finish_reason":"tool_calls"
+        }]});
+        app.config.base_url = crate::api::providers::serve_sse(vec![
+            (response.to_string(), Duration::ZERO),
+            ("[DONE]".into(), Duration::ZERO),
+        ])
+        .await;
+        app.sessions.add_message("user", "test").unwrap();
+        app.start_stream().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.streaming && app.sessions.current().messages.len() == 1 {
+                app.receive_token().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!app.sandbox.config.workspace_root.join("first").exists());
+        assert!(app.tool_round.is_none());
+        assert!(app.streaming && app.stream_task.is_some());
+        assert_eq!(saved_tool_result_ids(&app), ["c1", "c2"]);
+        let messages = &app.sessions.current().messages;
+        assert_eq!(messages[1].content, "starting");
+        let calls = messages[1].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call.arguments == "{}"));
+        assert!(messages[2..].iter().all(|m| m.is_error
+            && m.content.contains("truncated")
+            && m.content.contains("no tools in this batch ran")
+            && !m.content.contains("smaller edits")));
 
-        // The model sees an error that names the real problem…
-        assert!(app.cells.iter().any(|c| matches!(
-            c,
-            Cell::ToolResult { is_error: true, content, .. } if content.contains("truncated")
-        )));
-        // …and the stored record carries clean JSON, never the broken text.
-        assert!(app.sessions.current().messages.iter().any(|m| m
+        // Stand in for the response to the automatically started follow-up.
+        app.response = "done".into();
+        feed(&mut app, vec![]).await;
+        app.receive_token().await;
+        assert!(!app.streaming);
+        assert_eq!(app.cells.last(), Some(&Cell::Assistant("done".into())));
+    }
+
+    #[tokio::test]
+    async fn repeated_truncation_obeys_the_agent_stagnation_limit() {
+        let mut app = guarded_agent_app("truncation-loop");
+        app.streaming = true;
+        for round in 1..=AGENT_STAGNATION_LIMIT {
+            let (_, rx) = mpsc::channel(1);
+            app.tokens = Some(rx);
+            let error = TruncatedTools(vec![(format!("c{round}"), "write_file".into())]);
+            app.set_stream_result(Err(error.into())).await;
+            app.receive_token().await;
+            assert_eq!(app.streaming, round < AGENT_STAGNATION_LIMIT);
+            assert!(app.tool_round.is_none());
+        }
+        assert_eq!(saved_tool_result_ids(&app).len(), AGENT_STAGNATION_LIMIT);
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Notice(text)) if text.contains("not making progress"))
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_discards_unconsumed_completed_calls() {
+        let mut app = agent_app("interrupt-completed");
+        feed(&mut app, vec![ToolCall::new("c1", "list_files", "{}")]).await;
+        app.interrupt();
+        app.receive_token().await;
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(app.tool_round.is_none());
+        assert!(app.cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn excessive_progress_discards_even_a_completed_tool_batch() {
+        let mut app = agent_app("oversized-response");
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(StreamEvent::Delta("x".repeat(MAX_RESPONSE_TEXT_BYTES + 1)))
+            .unwrap();
+        drop(tx);
+        feed(&mut app, vec![ToolCall::new("c1", "list_files", "{}")]).await;
+        app.tokens = Some(rx);
+        app.receive_token().await;
+        assert!(!app.streaming);
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(app.tool_round.is_none());
+        assert!(matches!(app.cells.last(), Some(Cell::Error(text)) if text.contains("size limit")));
+    }
+
+    #[tokio::test]
+    async fn replay_cannot_repair_a_damaged_call_in_a_signed_batch() {
+        let config = Config {
+            provider: "gemini".into(),
+            model: "gemini-3-flash".into(),
+            api_key: Some("fixture".into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            ..Default::default()
+        };
+        let mut app = App::new(config, SessionManager::for_tests());
+        app.sessions
+            .add_assistant_with_tools(
+                String::new(),
+                None,
+                None,
+                vec![
+                    ToolCallRecord {
+                        id: "a".into(),
+                        name: "list_files".into(),
+                        arguments: "{}".into(),
+                        signature: Some("opaque".into()),
+                    },
+                    ToolCallRecord {
+                        id: "b".into(),
+                        name: "write_file".into(),
+                        arguments: "[]".into(),
+                        signature: None,
+                    },
+                ],
+                &app.config.provider,
+                &app.config.model,
+            )
+            .unwrap();
+        let error = app.start_stream().unwrap_err();
+        assert!(error.to_string().contains("signed"));
+        assert!(!app.streaming);
+        let calls = app.sessions.current().messages[0]
             .tool_calls
             .as_ref()
-            .is_some_and(|calls| calls.iter().any(|tc| tc.arguments == "{}"))));
+            .unwrap();
+        assert_eq!(calls[1].arguments, "[]");
     }
 
     #[tokio::test]
     async fn replay_repairs_truncated_arguments_and_missing_tool_results() {
         let config = Config {
+            model: "test".into(),
             api_key: Some("test-key".into()),
             base_url: "http://127.0.0.1:9/v1".into(),
             ..Default::default()
@@ -1263,17 +1383,21 @@ mod tests {
         let mut app = App::new(config, SessionManager::for_tests());
 
         // Doubly broken history: unterminated arguments AND no tool result.
-        app.sessions.add_assistant_with_tools(
-            String::new(),
-            None,
-            None,
-            vec![ToolCallRecord {
-                id: "c1".into(),
-                name: "edit_file".into(),
-                arguments: r#"{"new_string": "#.into(),
-                signature: None,
-            }],
-        ).unwrap();
+        app.sessions
+            .add_assistant_with_tools(
+                String::new(),
+                None,
+                None,
+                vec![ToolCallRecord {
+                    id: "c1".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"new_string": "#.into(),
+                    signature: None,
+                }],
+                &app.config.provider,
+                &app.config.model,
+            )
+            .unwrap();
 
         app.start_stream().expect("stream starts");
 
@@ -1296,10 +1420,11 @@ mod tests {
         feed(
             &mut app,
             vec![
-                tool_call_event("c1", "bash", r#"{"command":"echo hi"}"#),
-                tool_call_event("c2", "list_files", "{}"),
+                ToolCall::new("c1", "bash", r#"{"command":"echo hi"}"#),
+                ToolCall::new("c2", "list_files", "{}"),
             ],
-        );
+        )
+        .await;
         settle(&mut app).await;
         assert_eq!(saved_tool_result_ids(&app), vec!["c1", "c2"]);
         assert!(
@@ -1318,8 +1443,13 @@ mod tests {
         app.manual_approval = true; // park the write on its approval prompt
         feed(
             &mut app,
-            vec![tool_call_event("c1", "write_file", r#"{"path":"x","content":"y"}"#)],
-        );
+            vec![ToolCall::new(
+                "c1",
+                "write_file",
+                r#"{"path":"x","content":"y"}"#,
+            )],
+        )
+        .await;
         settle(&mut app).await;
         assert!(app.awaiting_approval());
         app.tool_round.as_mut().unwrap().in_flight =
@@ -1338,10 +1468,11 @@ mod tests {
         feed(
             &mut app,
             vec![
-                tool_call_event("c1", "list_files", "{}"),
-                tool_call_event("c2", "list_files", "{}"),
+                ToolCall::new("c1", "list_files", "{}"),
+                ToolCall::new("c2", "list_files", "{}"),
             ],
-        );
+        )
+        .await;
         app.receive_token().await; // saves the calls and starts c1
         assert!(app.has_inflight_tool());
         app.sessions.break_saves_for_tests();
@@ -1371,6 +1502,7 @@ mod tests {
         app.receive_token().await;
         assert_eq!(app.reasoning_secs, Some(0));
         drop(tx);
+        app.set_stream_result(Ok(CompletedTurn::default())).await;
         app.receive_token().await;
         assert_eq!(app.cells[0], Cell::Reasoning("plan".into(), Some(0)));
         assert_eq!(app.sessions.current().messages[0].reasoning_secs, Some(0));
@@ -1380,11 +1512,32 @@ mod tests {
     async fn an_answer_that_mentions_think_tags_is_shown_and_saved_in_full() {
         let mut app = test_app();
         let text = "Wrap reasoning in `<think>` tags, like <think>this</think>.";
-        feed(&mut app, vec![StreamEvent::Delta(text.into())]);
+        app.response = text.into();
+        feed(&mut app, vec![]).await;
         app.receive_token().await;
         assert_eq!(app.cells, vec![Cell::Assistant(text.into())]);
         assert_eq!(app.sessions.current().messages[0].content, text);
         assert_eq!(app.sessions.current().messages[0].reasoning, None);
+    }
+
+    #[tokio::test]
+    async fn disconnect_without_a_result_keeps_partial_text_and_reports_failure() {
+        let mut app = test_app();
+        let (tx, rx) = mpsc::channel(1);
+        app.streaming = true;
+        app.tokens = Some(rx);
+        tx.try_send(StreamEvent::Delta("partial".into())).unwrap();
+        drop(tx);
+
+        app.receive_token().await;
+        app.receive_token().await;
+
+        assert!(!app.streaming);
+        assert!(app.tool_round.is_none());
+        assert_eq!(app.sessions.current().messages.len(), 1);
+        assert!(app.sessions.current().messages[0].tool_calls.is_none());
+        assert_eq!(app.cells[0], Cell::Assistant("partial".into()));
+        assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
     }
 
     #[tokio::test]
@@ -1417,9 +1570,10 @@ mod tests {
     /// temp workspace and read-only permissions — for exercising the agent
     /// health guards round after round without real network traffic.
     fn guarded_agent_app(name: &str) -> App {
-        let mut config: Config =
-            serde_json::from_str(r#"{"provider":"openai","base_url":"http://127.0.0.1:9/v1"}"#)
-                .unwrap();
+        let mut config: Config = serde_json::from_str(
+            r#"{"provider":"openai","model":"test","base_url":"http://127.0.0.1:9/v1"}"#,
+        )
+        .unwrap();
         config.api_key = Some("test-key".into()); // runtime-only field
         let mut app = App::new(config, SessionManager::for_tests());
         let dir = std::env::temp_dir().join(format!("chatTUI_guard_{name}_{}", std::process::id()));
@@ -1437,12 +1591,13 @@ mod tests {
         for round in 0..3 {
             feed(
                 &mut app,
-                vec![tool_call_event(
-                    &format!("c{round}"),
+                vec![ToolCall::new(
+                    format!("c{round}"),
                     "write_file",
                     r#"{"path":"x","content":"y"}"#,
                 )],
-            );
+            )
+            .await;
             settle(&mut app).await;
         }
 
@@ -1462,12 +1617,13 @@ mod tests {
         for round in 0..4 {
             feed(
                 &mut app,
-                vec![tool_call_event(
-                    &format!("c{round}"),
+                vec![ToolCall::new(
+                    format!("c{round}"),
                     "write_file",
-                    &format!(r#"{{"path":"f{round}","content":"y"}}"#),
+                    format!(r#"{{"path":"f{round}","content":"y"}}"#),
                 )],
-            );
+            )
+            .await;
             settle(&mut app).await;
         }
 
@@ -1513,12 +1669,13 @@ mod tests {
         app.manual_approval = true;
         feed(
             &mut app,
-            vec![tool_call_event(
+            vec![ToolCall::new(
                 "c1",
                 "write_file",
                 r#"{"path":"a.txt","content":"hi"}"#,
             )],
-        );
+        )
+        .await;
         settle(&mut app).await;
         app
     }
@@ -1539,7 +1696,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| crate::ui::render(frame, app))
+            .draw(|frame| crate::ui::render(frame, app, &mut Default::default()))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let mut out = String::new();
@@ -1550,6 +1707,47 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_long_write_shows_its_line_count_before_and_after_reload() {
+        let mut app = agent_app("write-summary");
+        app.manual_approval = true;
+        let text = format!("{}\n{}", "a".repeat(2000), "more\n".repeat(5000));
+        let args = serde_json::json!({"path":"large.txt","content":text}).to_string();
+        feed(&mut app, vec![ToolCall::new("w1", "write_file", &args)]).await;
+        settle(&mut app).await;
+        assert!(app.awaiting_approval());
+        assert!(!app.is_animating());
+        assert_eq!(app.approval_request().unwrap().arguments, args);
+        assert!(screen(&app).contains("Write large.txt · 5001 lines"));
+        app.answer_approval(true);
+        settle(&mut app).await;
+        let file = app.sandbox.config.workspace_root.join("large.txt");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        assert!(screen(&app).contains("Write large.txt · 5001 lines"));
+        app.rebuild_cells();
+        assert!(screen(&app).contains("Write large.txt · 5001 lines"));
+        std::fs::remove_dir_all(&app.sandbox.config.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_approval_prompt_cancels_any_transcript_drag() {
+        let app = parked_on_write("approval-selection").await;
+        let mut selection = crate::ui::selection::Selection::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        let other = App::new(Config::default(), SessionManager::for_tests());
+        terminal
+            .draw(|frame| crate::ui::render(frame, &other, &mut selection))
+            .unwrap();
+        assert!(selection.start(0, 1));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &mut selection))
+            .unwrap();
+        assert_eq!(selection.finish(20, 1), None);
+        assert!(app.awaiting_approval());
+        std::fs::remove_dir_all(&app.sandbox.config.workspace_root).unwrap();
     }
 
     #[tokio::test]
@@ -1574,6 +1772,7 @@ mod tests {
         // The user sees the card and why the agent is idle.
         let shown = screen(&app);
         assert!(shown.contains("Approve this tool call?"), "{shown}");
+        assert!(!shown.contains("ctrl+t"), "{shown}");
         assert!(shown.contains("Waiting for your approval"), "{shown}");
 
         // More ticks change nothing while the user decides.
@@ -1634,7 +1833,7 @@ mod tests {
         // Reads never ask.
         let mut app = agent_app("manual-read");
         app.manual_approval = true;
-        feed(&mut app, vec![tool_call_event("c1", "list_files", "{}")]);
+        feed(&mut app, vec![ToolCall::new("c1", "list_files", "{}")]).await;
         settle(&mut app).await;
         assert!(!app.awaiting_approval());
         assert!(app.cells.iter().any(|c| matches!(
@@ -1652,12 +1851,13 @@ mod tests {
         app.sandbox.config.permission_mode = PermissionMode::ReadOnly;
         feed(
             &mut app,
-            vec![tool_call_event(
+            vec![ToolCall::new(
                 "c1",
                 "write_file",
                 r#"{"path":"a.txt","content":"hi"}"#,
             )],
-        );
+        )
+        .await;
         settle(&mut app).await;
         assert!(!app.awaiting_approval());
         assert!(app.cells.iter().any(|c| matches!(
@@ -1676,11 +1876,12 @@ mod tests {
         feed(
             &mut app,
             vec![
-                tool_call_event("c1", "list_files", "{}"),
-                tool_call_event("c2", "write_file", r#"{"path":"a.txt","content":"hi"}"#),
-                tool_call_event("c3", "bash", r#"{"command":"echo hi"}"#),
+                ToolCall::new("c1", "list_files", "{}"),
+                ToolCall::new("c2", "write_file", r#"{"path":"a.txt","content":"hi"}"#),
+                ToolCall::new("c3", "bash", r#"{"command":"echo hi"}"#),
             ],
-        );
+        )
+        .await;
         settle(&mut app).await;
         // The read ran; the write waits, with the shell queued behind it.
         assert_eq!(
@@ -1742,10 +1943,11 @@ mod tests {
         feed(
             &mut app,
             vec![
-                tool_call_event("c1", "write_file", r#"{"path":"a.txt","content":"hi"}"#),
-                tool_call_event("c2", "bash", r#"{"command":"echo hi"}"#),
+                ToolCall::new("c1", "write_file", r#"{"path":"a.txt","content":"hi"}"#),
+                ToolCall::new("c2", "bash", r#"{"command":"echo hi"}"#),
             ],
-        );
+        )
+        .await;
         settle(&mut app).await;
         // The mode asks about writes, so the write waits for a yes — even
         // though approval is on auto.
@@ -1779,11 +1981,13 @@ mod tests {
         for key in [
             press(KeyCode::Char('x'), KeyModifiers::NONE),
             press(KeyCode::Enter, KeyModifiers::NONE),
+            press(KeyCode::Char('t'), KeyModifiers::CONTROL),
             press(KeyCode::Char('y'), KeyModifiers::CONTROL),
             press(KeyCode::Char('n'), KeyModifiers::ALT),
         ] {
             assert!(crate::handle_key(&mut app, key));
             assert!(app.awaiting_approval());
+            assert!(app.overlay.is_none());
             assert!(app.composer.is_empty());
         }
         // A held key's auto-repeat is not an answer either.

@@ -95,7 +95,7 @@ pub struct SandboxConfig {
     pub workspace_root: PathBuf,
     pub auto_approve: bool,
     pub allow_shell: bool,
-    pub max_file_size: usize, // bytes
+    pub max_file_size: usize, // bytes for read_file and edit_file
     /// Hard timeout for the `bash` tool; enforced by killing the command's
     /// process group. Clamped to at least [`MIN_SHELL_TIMEOUT_SECS`].
     pub shell_timeout: Duration,
@@ -341,14 +341,14 @@ impl Sandbox {
         self.authorize(ToolKind::Write)?;
         let full = self.resolve_path(path)?;
         self.check_access(&full, Access::Write)?;
-        self.ensure_content_size(content)?;
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).await.context("creating parent dirs")?;
             self.check_parent(parent)?;
         }
         let old_lines = match fs::metadata(&full).await {
-            Ok(metadata) if metadata.is_file() => read_limited_file(&full, self.config.max_file_size)
-                .await.context("reading old file")?.lines().count(),
+            Ok(metadata) if metadata.is_file() => {
+                count_file_lines(&full).await.context("reading old file")?
+            }
             Ok(_) => return Err(anyhow!("not a file: {path}")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error).context("checking old file"),
@@ -660,17 +660,8 @@ impl Sandbox {
         let kind = ToolKind::from_tool_name(&tool_call.name)
             .ok_or_else(|| anyhow!("unknown tool: {}", tool_call.name))?;
         self.authorize(kind)?;
-        // Never silently fall back to empty arguments: unparseable JSON
-        // almost always means the call was truncated mid-stream, and the
-        // model deserves an error that says so (and how to recover).
-        let args: Value = match serde_json::from_str(&tool_call.arguments) {
-            Ok(value) => value,
-            Err(_) => {
-                return Err(anyhow!(
-                    "tool call arguments are not valid JSON — they most likely arrived truncated when the stream was cut mid-call; retry with smaller edits"
-                ));
-            }
-        };
+        let args: Value = serde_json::from_str(&tool_call.arguments)
+            .context("invalid or truncated JSON arguments — tool did not run")?;
         match tool_call.name.as_str() {
             "read_file" => {
                 let path = args["path"]
@@ -1159,6 +1150,34 @@ fn format_shell_parts(stdout: &[u8], stderr: &[u8], status_text: &str, failure: 
     result
 }
 
+/// Count replaced lines without loading the old file (or a single long line)
+/// into memory. Keep refusing non-UTF-8 targets, even across buffer boundaries.
+async fn count_file_lines(path: &Path) -> Result<u64> {
+    let mut file = fs::File::open(path).await?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut pending = 0;
+    let mut lines = 0;
+    let mut last = b'\n';
+    loop {
+        let n = file.read(&mut buf[pending..]).await?;
+        if n == 0 {
+            ensure!(pending == 0, "file is not UTF-8");
+            return Ok(lines + u64::from(last != b'\n'));
+        }
+        let end = pending + n;
+        last = buf[end - 1];
+        lines += buf[pending..end].iter().filter(|&&b| b == b'\n').count() as u64;
+        pending = match std::str::from_utf8(&buf[..end]) {
+            Ok(_) => 0,
+            Err(err) if err.error_len().is_none() => {
+                buf.copy_within(err.valid_up_to()..end, 0);
+                end - err.valid_up_to()
+            }
+            Err(_) => return Err(anyhow!("file is not UTF-8")),
+        };
+    }
+}
+
 /// The metadata check is only a fast rejection: enforce the limit again as
 /// bytes are read so a concurrently growing file cannot exhaust memory.
 async fn read_limited_file(path: &Path, max: usize) -> Result<String> {
@@ -1532,14 +1551,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_and_edit_refuse_oversize_content_without_replacing_the_file() {
+    async fn write_replaces_large_files_while_reads_and_edits_stay_bounded() {
         let root = unique_root("write-limit");
         let mut sandbox = Sandbox::with_root(root.clone());
         sandbox.config.max_file_size = 8;
-        sandbox.write_file("a.txt", "ok").await.unwrap();
-        assert!(sandbox.write_file("a.txt", "123456789").await.is_err());
+        let text = format!("{}界\r\nlast", "x".repeat(1024 * 1024 - 1));
+        let result = sandbox.write_file("a.txt", &text).await.unwrap();
+        assert_eq!(result, "wrote a.txt (+2)");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), text);
+        assert!(sandbox.read_file("a.txt", 1, 1).await.is_err());
+        assert!(sandbox.edit_file("a.txt", "last", "end").await.is_err());
+        let result = sandbox.write_file("a.txt", "ok").await.unwrap();
+        assert_eq!(result, "wrote a.txt (+1 -2)");
         assert!(sandbox.edit_file("a.txt", "ok", "123456789").await.is_err());
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "ok");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_non_utf8_files_are_left_untouched() {
+        let root = unique_root("write-binary");
+        let sandbox = Sandbox::with_root(root.clone());
+        let mut bytes = vec![b'x'; 1024 * 1024];
+        for tail in [0xff, 0xe2] {
+            bytes.push(tail);
+            std::fs::write(root.join("binary"), &bytes).unwrap();
+            assert!(sandbox.write_file("binary", "text").await.is_err());
+            assert_eq!(std::fs::read(root.join("binary")).unwrap(), bytes);
+            bytes.pop();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1931,6 +1972,7 @@ mod tests {
         let call = ToolCall::new("1", "read_file", r#"{"path": "#);
         let err = sandbox.execute_tool(&call).await.unwrap_err();
         assert!(err.to_string().contains("truncated"), "unexpected: {err}");
+        assert!(!err.to_string().contains("smaller edits"));
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! Background context preparation and content-free UI/persistence updates.
 use super::App;
 use crate::api::client::ApiClient;
-use crate::api::types::{CompletionRequest, StreamEvent, TokenUsage};
+use crate::api::types::{CompletedTurn, CompletionRequest, StreamEvent, TokenUsage};
 use crate::context::{self, Budget, CompactionState, ContextInput, ContextReport};
 use anyhow::Result;
 use tokio::sync::mpsc::{error::TryRecvError, Receiver, Sender};
@@ -50,7 +50,7 @@ impl ContextJob {
         client: ApiClient,
         updates: Sender<ContextUpdate>,
         events: Sender<StreamEvent>,
-    ) -> Result<()> {
+    ) -> Result<CompletedTurn> {
         let Self {
             mut request,
             source,
@@ -60,16 +60,17 @@ impl ContextJob {
         } = self;
         let prepared =
             context::prepare(&client, &request, &source, budget, focus.as_deref()).await?;
+        let mut report = prepared.report;
         updates
             .send(ContextUpdate {
                 identity: identity.clone(),
-                report: prepared.report,
+                report: report.clone(),
                 compaction: prepared.compaction,
             })
             .await?;
         request.messages = prepared.messages;
         if focus.is_some() {
-            return Ok(());
+            return Ok(CompletedTurn::default());
         }
         match client.stream_request(request.clone(), events.clone()).await {
             Err(error)
@@ -79,20 +80,30 @@ impl ContextJob {
             {
                 let _ = events
                     .send(StreamEvent::Notice(
-                        "context limit reported; compacting and retrying once".into(),
+                        "context limit reported — reducing input and retrying once".into(),
                     ))
                     .await;
-                // A typed context error is emitted only before answer/tool output.
-                let prepared =
-                    context::prepare(&client, &request, &source, budget, Some("")).await?;
+                // The provider can have less room than estimated, even on the
+                // first tool round when there is no older task to summarize.
+                let omitted = context::prune_writes(&mut request.messages, report.input_tokens);
+                let compaction = if omitted > 0 {
+                    report.pruned += omitted;
+                    report.input_tokens = context::estimate(&request.messages, &request.tools);
+                    None
+                } else {
+                    let prepared =
+                        context::prepare(&client, &request, &source, budget, Some("")).await?;
+                    request.messages = prepared.messages;
+                    report = prepared.report;
+                    prepared.compaction
+                };
                 updates
                     .send(ContextUpdate {
                         identity,
-                        report: prepared.report,
-                        compaction: prepared.compaction,
+                        report,
+                        compaction,
                     })
                     .await?;
-                request.messages = prepared.messages;
                 client.stream_request(request, events).await
             }
             result => result,
@@ -168,7 +179,7 @@ impl App {
                             update.report.kept, update.report.input_tokens, update.report.summary_ms));
                     }
                     if update.report.pruned > 0 {
-                        self.push_notice(format!("omitted {} old tool-result bodies from API context; saved history retained", update.report.pruned));
+                        self.push_notice(format!("omitted {} tool results or file bodies from API context; saved history retained", update.report.pruned));
                     }
                     self.context_view = Some(ContextView {
                         identity: update.identity,
@@ -271,6 +282,7 @@ mod tests {
                 content: m.content.clone(),
                 tool_call_id: m.tool_call_id.clone(),
                 tool_calls: None,
+                replay_scope: None,
                 is_error: false,
                 reasoning: None,
                 reasoning_secs: None,
@@ -318,7 +330,7 @@ mod tests {
         let (client, captures) = fixtures::client(false, 0);
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(4);
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
-        ContextJob {
+        let turn = ContextJob {
             request: fixtures::request(&source),
             source,
             budget: fixtures::budget(),
@@ -329,6 +341,7 @@ mod tests {
         .await
         .unwrap();
         app.context_updates = Some(update_rx);
+        app.set_stream_result(Ok(turn)).await;
         app.tokens = Some(event_rx);
         app.streaming = true;
         app.context_preparing = true;
@@ -355,7 +368,7 @@ mod tests {
         let (client, captures) = fixtures::client(false, 0);
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(4);
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
-        ContextJob {
+        let turn = ContextJob {
             request: fixtures::request(&source),
             source,
             budget: fixtures::budget(),
@@ -366,6 +379,7 @@ mod tests {
         .await
         .unwrap();
         app.context_updates = Some(update_rx);
+        app.set_stream_result(Ok(turn)).await;
         app.tokens = Some(event_rx);
         app.streaming = true;
         app.receive_token().await;
@@ -380,6 +394,57 @@ mod tests {
         assert!(!app.cells.iter().any(
             |cell| matches!(cell, Cell::Assistant(text) if text.contains("Reference summary:"))
         ));
+    }
+
+    #[tokio::test]
+    async fn provider_overflow_after_one_write_retries_with_the_result_and_no_file_body() {
+        use crate::api::types::{Message, ToolCall};
+        let args = serde_json::json!({"path":"a", "content":"a".repeat(32_000)});
+        let source = ContextInput {
+            messages: vec![
+                Message::new(Role::User, "write a file"),
+                Message::new(Role::Assistant, "").with_tool_calls(vec![ToolCall::new(
+                    "w",
+                    "write_file",
+                    args.to_string(),
+                )]),
+                Message::tool_result("w", "wrote a (+1)"),
+            ],
+            boundaries: vec![(0, 0), (1, 1)],
+            previous: None,
+        };
+        let app = app_with_source(&source);
+        let (client, captures) = fixtures::client(false, 1);
+        let (update_tx, mut updates) = tokio::sync::mpsc::channel(4);
+        let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+        ContextJob {
+            request: fixtures::request(&source),
+            source,
+            budget: fixtures::budget(),
+            focus: None,
+            identity: ContextIdentity::new(&app),
+        }
+        .run(client, update_tx, event_tx)
+        .await
+        .unwrap();
+        let calls = captures.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let first = &calls[0].messages;
+        let retry = &calls[1].messages;
+        assert_eq!(
+            first[1].tool_calls.as_ref().unwrap()[0].arguments,
+            args.to_string()
+        );
+        assert_eq!(retry[0], first[0]);
+        assert_eq!(retry[2..], first[2..]);
+        let call = &retry[1].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.id, "w");
+        assert!(call.arguments.contains("32000 bytes"));
+        assert_eq!(updates.try_recv().unwrap().report.pruned, 0);
+        let update = updates.try_recv().unwrap();
+        assert_eq!(update.report.pruned, 1);
+        assert!(update.compaction.is_none());
+        assert_eq!(update.report.input_tokens, context::estimate(retry, &[]));
     }
 
     #[tokio::test]
@@ -504,7 +569,8 @@ mod tests {
                 &self,
                 _request: &CompletionRequest,
                 _tx: Sender<StreamEvent>,
-            ) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + '_>> {
+            ) -> Pin<Box<dyn Future<Output = Result<CompletedTurn, Failure>> + Send + '_>>
+            {
                 Box::pin(async move {
                     let _flag = DropFlag(self.dropped.clone());
                     self.started.notify_one();
@@ -526,7 +592,7 @@ mod tests {
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
         let request = fixtures::request(&source);
         app.stream_task = Some(tokio::spawn(async move {
-            let _ = ContextJob {
+            ContextJob {
                 request,
                 source,
                 budget: fixtures::budget(),
@@ -534,7 +600,7 @@ mod tests {
                 identity,
             }
             .run(client, update_tx, event_tx)
-            .await;
+            .await
         }));
         app.context_updates = Some(update_rx);
         app.tokens = Some(event_rx);

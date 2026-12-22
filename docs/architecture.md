@@ -14,8 +14,10 @@ flowchart TD
     Sessions --> App
     App --> UI[ui: render transcript, composer, status, overlays]
     App --> Api[ApiClient: same-model retries]
-    Api --> Backend[ChatBackend protocol adapter]
-    Backend --> Remote[OpenAI-compatible, Anthropic, or Gemini endpoint]
+    Api --> Backend[GenaiBackend]
+    Backend --> Remote[OpenAI-compatible, Anthropic, Gemini, or Ollama endpoint]
+    Api --> Outcome[CompletedTurn or error]
+    Outcome --> App
     Api --> Events[bounded StreamEvent channel]
     Events --> App
     App --> Tools[tools: registered model-call schemas]
@@ -30,15 +32,15 @@ The application is divided into these boundaries:
 
 | Area | Responsibility |
 | --- | --- |
-| `main.rs` | Load state, parse workspace CLI options, own terminal setup/restoration, dispatch keyboard and paste events, and drive the render loop. |
+| `main.rs` | Load state, parse workspace CLI options, own terminal setup/restoration, dispatch keyboard, mouse and paste events, and drive the render loop. |
 | `context.rs` | Request-only token estimates, model budgets, stale-result pruning, and rolling summary preparation. |
-| `config.rs`, `paths.rs` | Provider registry, credentials, model defaults, HTTP timeouts, agent limits, sandbox settings, and the shared per-user data-directory path. |
+| `config.rs`, `paths.rs` | Provider registry, credentials, model choices, HTTP timeouts, agent limits, sandbox settings, and the shared per-user data-directory path. |
 | `app/` | Application state and user actions: composer, slash commands, provider/model pickers, overlays, request preparation, stream consumption, and agent rounds. |
-| `api/` | Protocol-neutral chat types and orchestration, failure classification, SSE framing, and provider-specific request/response adapters. |
-| `tools/` | Tool schemas sent to models, provider schema conversions, and web-tool dispatch. |
+| `api/` | Protocol-neutral chat types and orchestration, failure classification, model discovery and the `genai` integration. |
+| `tools/` | Tool schemas sent to models and web-tool dispatch. |
 | `sandbox/` | Workspace file operations, application permissions, shell supervision, sensitive-name checks, and Linux Landlock/seccomp setup. |
 | `session/` | Persistent conversations and atomic JSON snapshots. |
-| `ui/` | Ratatui rendering, transcript formatting, markdown subset, reasoning display, status rows, and overlays. |
+| `ui/` | Ratatui rendering, transcript formatting and selection, markdown subset, reasoning display, status rows, and overlays. |
 | `clipboard.rs`, `code.rs` | Fenced-code extraction and best-effort system/terminal clipboard support. |
 
 ## Process startup and shutdown
@@ -46,32 +48,32 @@ The application is divided into these boundaries:
 1. The `#[tokio::main]` entry point loads `Config`. `paths.rs` resolves the user's home directory and names `~/.chatTUI` as the shared app-data directory. Config is read only from `~/.chatTUI/config.json`; a `config.json` beside the executable or in the current working directory is ignored. A present but unreadable or invalid file is a startup error. If none exists, defaults and provider environment variables are used.
 2. CLI parsing runs after file/environment configuration. `--sandbox`, `--target`, and `--workspace` take a directory path and set the initial workspace. `--help` prints usage and exits. Unknown flags are errors; non-flag positional arguments are ignored.
 3. `SessionManager::load` uses `~/.chatTUI/sessions.json`, falling back to `./sessions.json` only if no home directory can be determined. It reads and validates stored history, creates a first session when needed, and clamps the selected-session index to the available range. The first-session save creates `~/.chatTUI` when the directory does not yet exist.
-4. `App::new` resolves the configured permission mode and OS-isolation mode, validates the optional target directory, creates the `Sandbox`, rebuilds transcript cells from the active session, and may start an asynchronous model-list fetch for a custom provider without a configured model.
-5. Terminal setup enables raw mode, the alternate screen, bracketed paste, and mouse capture (so the wheel scrolls the transcript instead of reaching the app as Up/Down keys; text selection needs Shift+drag, or Option+drag in iTerm2). Each successful setup step is tracked so partial setup failures can unwind. A panic hook restores the terminal when a panic occurs on the terminal-owning thread. Release builds unwind, so a panic in a background task becomes a task error that the app reports as a failed request or tool.
-6. The main loop polls app-side work, draws the screen only when needed (after input, and every tick while a request, tool, model fetch, clipboard job, retry countdown or quit hint is active, plus one tick after), polls terminal input for up to 50 ms, then drains queued events. It accepts only key presses and repeats (not key releases), scrolls the transcript three lines per wheel notch when no overlay is open, forwards paste events to the composer, and checks the quit state.
-7. On exit, the terminal guard disables mouse capture and bracketed paste, leaves the alternate screen, disables raw mode, and shows the cursor. `/quit` and double `Ctrl+C` request exit. If a tool is still running, shutdown first interrupts it and waits for its outcome to be recorded; the runtime is not dropped while that tool outcome is unknown.
+4. `App::new` resolves the configured permission mode and OS-isolation mode, validates the optional target directory, creates the `Sandbox`, and rebuilds transcript cells from the active session. Model discovery waits until the picker opens.
+5. Terminal setup enables raw mode, the alternate screen, bracketed paste, mouse capture and focus reporting. The wheel scrolls the transcript. Left-drag selects text and release copies it. Each successful setup step is tracked so partial setup failures can unwind. A panic hook restores the terminal when a panic occurs on the terminal-owning thread. Release builds unwind, so a panic in a background task becomes a task error that the app reports as a failed request or tool.
+6. The main loop polls app-side work, draws when needed, polls terminal input for up to 50 ms, then drains queued events. Active work, retry countdowns and quit hints trigger redraws, including one final frame when they stop. A pending approval can sit idle. Ordinary mouse movements leave the screen unchanged. It accepts only key presses and repeats (not key releases), scrolls the transcript three lines per wheel notch when no overlay or approval is open, forwards paste events to the composer, and checks the quit state.
+7. On exit, the terminal guard disables focus reporting, mouse capture and bracketed paste, leaves the alternate screen, disables raw mode, and shows the cursor. `/quit` and double `Ctrl+C` request exit. If a tool is still running, shutdown first interrupts it and waits for its outcome to be recorded; the runtime is not dropped while that tool outcome is unknown.
 
 The main loop calls `receive_token`, `receive_models`, and `receive_clipboard` before each draw. These methods poll channels or completed task handles rather than blocking the UI on unfinished network, shell, filesystem, or clipboard work.
 
 ## Configuration and runtime defaults
 
-`Config` is deserialized with serde defaults, then combined with environment values. Built-in providers are registered in this order: OpenAI, Anthropic, Gemini. If a provider is not specified, the first built-in with a nonempty key wins; OpenAI is the fallback. The built-in model defaults are `gpt-4o-mini`, `claude-sonnet-4-5`, and `gemini-2.5-flash`.
+`Config` loads the configured provider or chooses the first provider with a key in registry order. OpenAI, Anthropic and Gemini come first, followed by custom entries in file order. Without keys or an explicit provider, OpenAI is the startup provider. No provider has a hardcoded model.
 
-The built-in key variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`. Custom provider entries under `custom_providers` are always OpenAI-compatible and can supply an `id`, optional display `name`, `base_url`, optional `api_key`, and optional `model`. A custom provider's `{ID}_API_KEY` environment value overrides its file key. Empty IDs, built-in ID collisions, and later duplicate custom IDs do not add providers. Provider lookup accepts case-insensitive exact IDs/names and unambiguous prefixes.
+Custom entries have an `id` and `base_url`, with optional `name`, `model`, `api_key` and `protocol`. The protocol defaults to `openai-compatible`. Only explicit `ollama` entries permit keyless access. Nonempty `{ID}_API_KEY` environment variables override file keys. Empty IDs, built-in ID collisions and later duplicate IDs are ignored. Provider lookup accepts case-insensitive exact IDs and names, then unambiguous prefixes.
 
 `config.json` can contain API keys as ordinary plaintext JSON. The application reads the user-level file from `~/.chatTUI/config.json` and remembers the loaded path. `/context <tokens>` atomically saves only the top-level `context_window` value to that file, preserving other settings and unknown keys without serializing environment credentials or other runtime state. Without a loaded file, it creates the user-level file; without a home directory the save fails with an error. New files use restrictive Unix permissions; existing file permissions are preserved. Failed saves do not update the active limit. The application does not provide an encrypted credential store. The application does not automatically migrate files from other locations.
 
-For a selected provider, `{ID}_BASE_URL` and `{ID}_MODEL` environment variables are used when setting a provider or filling an empty configured value. Provider switching updates the endpoint, model, and active API key, invalidates the prior model cache, and can begin a background model fetch. A custom provider without a pinned model chooses from the live endpoint catalog: first a `free/` model if offered, then its configured default if present, then the first case-insensitively sorted model. That automatic lookup fails quietly; an explicit user model choice is not overwritten.
+The startup provider keeps any top-level `base_url` and `model` overrides. Otherwise `{ID}_BASE_URL` and `{ID}_MODEL` take precedence over the custom entry. Switching providers restores the resolved settings and discards the previous model cache. For providers without an explicit model, the picker and `/model <id>` save the confirmed ID to `remembered_models` under the provider ID. The same atomic config writer preserves unrelated settings. If saving fails, the choice stays active in memory and the app reports the error.
 
 Relevant defaults are:
 
 | Setting | Default and runtime effect |
 | --- | --- |
-| Temperature | Unset: the provider's own default applies (the only value reasoning models accept). A configured `temperature` is sent as-is. |
-| `reasoning_effort` | `auto`; supported values are `auto`, `off`, `low`, `medium`, and `high`. `auto` leaves provider defaults unchanged. |
+| Temperature | Unset by default. Anthropic requests omit a configured temperature when thinking controls or the model require it. |
+| `reasoning_effort` | `auto` leaves provider defaults unchanged. Explicit levels are `off`, `low`, `medium`, `high`, `xhigh` and `max`. Support varies by provider and model. |
 | `context_window` | Unset; a top-level token count overrides the per-model and default windows. Without either, every model is assumed to have 128,000 tokens. `/context <tokens>` validates, applies and saves it. |
 | Connect timeout | 15 seconds; clamped to at least one second when constructing a client. |
-| Model-progress idle timeout | 90 seconds without answer text or tool-call progress; SSE heartbeat traffic does not reset it. It is not a total-generation timeout. |
+| Model-progress idle timeout | 90 seconds without answer text, reasoning or tool-call progress. SSE heartbeat traffic does not reset this timer. |
 | `sandbox.enabled` | `true`, while no workspace is implicitly selected. |
 | `sandbox.permission_mode` | Unset; derived from legacy switches. The default `auto_approve=true`, `allow_shell=true` resolves to `full-auto`. |
 | `sandbox.os_isolation` | `auto`; apply Linux isolation when available and report any missing layer. |
@@ -81,13 +83,13 @@ Relevant defaults are:
 | Web tools | Off until `/web` enables them. |
 | Shell timeout | 300 seconds by default. Top-level `bash_timeout` in `M:SS` takes precedence over legacy `sandbox.shell_timeout_secs`; enforcement clamps the result to at least one second. |
 
-Unknown permission-mode values fail closed to `read-only` and add a transcript error. Unknown OS-isolation values fall back to `auto` and are reported. Only `/context <tokens>` writes its setting back to configuration; provider, model, workspace, toggles, and approval changes are session-local unless the user edits `config.json` themselves.
+Unknown permission-mode values fail closed to `read-only` and add a transcript error. Unknown OS-isolation values fall back to `auto` and are reported. Selecting a provider, setting effort, choosing a workspace and changing approval or other toggles affect the current run only.
 
 ## Terminal input and `App` state
 
-`App` keeps the active conversation as persisted `Session` messages plus a presentation-oriented `cells` list. It also holds the live assistant `response`, pending model events, pending tool calls, stream/task handles, composer text and byte cursor, prompt recall state, model catalog, current overlay, and per-run agent health counters.
+`App` keeps the active conversation as persisted `Session` messages plus a presentation-oriented `cells` list. It also holds the live assistant `response`, pending model events, confirmed tool rounds, stream/task handles, composer text and byte cursor, prompt recall state, model catalog, current overlay, and per-run agent health counters.
 
-The keyboard handler gives priority to global controls and open overlays, then transcript scrolling and approval prompts, and finally the composer. An overlay owns ordinary keys while open. Global controls include `Esc`, `Ctrl+T` (tool details), `Ctrl+H` (history), `Ctrl+G` (code blocks), and `Ctrl+R` (reasoning display). The composer supports Unicode-character cursor movement, word movement, home/end, multiline paste, prompt history, newline via Alt+Enter (Shift+Enter too on terminals that report it), slash completion with Tab, and submit with Enter. Its byte limit is 1 MiB and its visible height is capped at eight wrapped rows.
+The keyboard handler gives priority to global controls and open overlays, then transcript scrolling and approval prompts, and finally the composer. An overlay owns ordinary keys while open. Global controls include `Esc`, `Ctrl+H` (history), `Ctrl+G` (code blocks), and `Ctrl+R` (reasoning display). The composer supports Unicode-character cursor movement, word movement, home/end, multiline paste, prompt history, newline via Alt+Enter (Shift+Enter too on terminals that report it), slash completion with Tab, and submit with Enter. Its byte limit is 1 MiB and its visible height is capped at eight wrapped rows.
 
 Slash commands dispatch locally rather than becoming model messages. Only a known command name runs; text that starts with a path such as `/usr/bin/foo` is sent as an ordinary message, and a mistyped command is reported and left in the composer. While a response streams, only `/quit`, `/help` and a bare `/context` run:
 
@@ -98,91 +100,93 @@ Slash commands dispatch locally rather than becoming model messages. Only a know
 | `/compact [focus]` | Summarize older tasks without appending a user turn or generating an ordinary answer. |
 | `/context [tokens]` | Show context usage and the window, or validate and persist a global context-window override. The footer updates immediately. |
 | `/history`, `/code`, `/model`, `/provider` | Open the corresponding picker. `/model <id>` and `/provider <id>` can also be set directly. |
-| `/effort` | Open the effort picker; `/effort <level>` (`auto`, `off`, `low`, `medium`, or `high`) sets a level directly. |
+| `/effort` | Open the effort picker or use `/effort <level>` to set a level directly. |
 | `/agent` | Toggle agent mode. The mode does not bypass sandbox or permission gates. |
 | `/network`, `/web` | Toggle shell network access or web tools for the current app run. Neither accepts arguments. |
 | `/approve`, `/approve auto`, `/approve manual` | Toggle or set manual approval for eligible local side-effecting tools. |
 | `/sandbox` | Show status; `/sandbox <path>` selects and canonicalizes a workspace. |
 | `/quit` | Request application exit. |
 
-The model picker fetches the active provider's model list in the background and caches it for five minutes; `r` refreshes it. It needs an API key. Direct `/model <id>` uses a case-insensitive exact match, then a unique prefix or suffix from the cache, and otherwise keeps the argument as typed. The provider picker shows configured endpoints and whether a key is available; switching providers does not rewrite session history.
+The model picker fetches the active provider's model list in the background and caches it for five minutes; `r` refreshes it. Native Ollama allows a missing API key. Direct `/model <id>` uses a case-insensitive exact match, then a unique prefix or suffix from the cache, and otherwise keeps the argument as typed. The provider picker shows configured endpoints and whether a key is available; switching providers does not rewrite session history.
 
-`/effort` opens a centered overlay card with the active level preselected. Up/Down move through the five choices and wrap at either end; Enter applies the selected level and closes the card, while Escape closes it without changing the value. `/effort <level>` sets a value directly. Both forms change the in-memory setting for the current run and do not write back to `config.json`.
+`/effort` opens a centered overlay card with the active level preselected. Up/Down move through the seven choices and wrap at either end; Enter applies the selected level and closes the card, while Escape closes it without changing the value. `/effort <level>` sets a value directly. Both forms change the in-memory setting for the current run and do not write back to `config.json`.
 
-The `Esc` action closes an overlay first, interrupts a running stream second, and clears composer text otherwise. `Ctrl+C` must be pressed twice within two seconds to request exit. During a tool round, the UI remains alive until the current operation is resolved and queued calls have replay-safe results.
+The `Esc` action cancels an active drag, closes an overlay, interrupts a running stream, or clears composer text, in that order. `Ctrl+C` must be pressed twice within two seconds to request exit. During a tool round, the UI remains alive until the current operation is resolved and queued calls have replay-safe results.
 
-During a model request, `App::interrupt` aborts the stream task and drops its event receiver so queued or later deltas cannot reach the transcript. It clears streaming, elapsed-time, retry, pending-call, and agent-health state, then commits any accumulated response through `finish_partial`. An interruption before output creates no assistant message; repeating an interruption does not commit the same response twice. An in-flight tool follows the cancellation rules described below.
+During a model request, `App::interrupt` aborts the stream task and drops its event receiver so queued or later deltas cannot reach the transcript. It clears streaming, elapsed-time, retry and agent-health state, then commits any accumulated response through `finish_partial`. An interruption before output creates no assistant message; repeating an interruption does not commit the same response twice. An in-flight tool follows the cancellation rules described below.
 
 ## Sending a message and constructing model context
 
-When Enter submits ordinary text, the app trims it, ignores an empty result, enforces the 1 MiB composer limit, records it in prompt recall, adds a user transcript cell, and appends it to the current session. The history save is attempted immediately; a save failure is made visible, but normal chat streaming still proceeds.
+If the active profile has no selected model, submitting ordinary text opens the model picker when credentials allow it. The draft remains in the composer and history is unchanged. After a choice, the user can send the draft with Enter.
+
+The app trims the message, skips empty input and enforces the 1 MiB limit. It checks the configured reasoning effort against the selected provider and model before recording the prompt or appending the user message. If this check fails, the draft stays in the composer. A history save failure is reported but ordinary chat can still proceed.
 
 `App::start_stream` then:
 
-1. Requires an active provider API key. If none is present, the selected provider's key-variable name is shown in an error.
-2. Reconstructs protocol-neutral API messages from the saved transcript. Message content is replayed exactly as saved; reasoning is kept in its own field and never replayed, so a literal `<think>` in any message is ordinary text. Tool-call arguments that are malformed or exceed their limit are replaced with `{}` for replay, with a notice. Provider signatures are carried into the reconstructed tool calls.
+1. Requires a selected model and checks credentials for all protocols except native Ollama.
+2. Reconstructs protocol-neutral API messages from the saved transcript. Message content is replayed exactly as saved; reasoning is kept in its own field and never replayed, so a literal `<think>` in any message is ordinary text. A malformed or oversized argument object in an unsigned batch becomes `{}` for replay, with a notice. If the batch carries a replayable signature, the app stops before sending the damaged batch. New messages carry the provider, model and replay format version for signatures. A mismatch omits the signatures. Legacy messages use the signature shape to distinguish Anthropic blocks from Gemini signatures.
 3. Normalizes the reconstructed history through `pair_history_tools`: assistant messages with empty content (such as reasoning-only turns) are omitted when they have no tool calls. Assistant turns with tool calls remain eligible for replay even when their text is empty. Results are paired immediately with the assistant turn that requested them (call ids within a turn are unique, because duplicates and empty ids are rejected when the stream arrives), missing results are backfilled with a cautious “may have run” result, and orphan results are excluded from the outgoing request. These transformations leave saved history unchanged.
-4. Determines whether agent tools can be offered. This requires agent mode, both sandbox enable switches, and a selected workspace. If enabled, it adds the agent system prompt only when the reconstructed history has no system message. Tool schemas are supplied for file and shell tools; web schemas are added only when web access checks pass. The runtime permission layer still enforces every tool call, including calls the model makes without an advertised schema.
+4. Determines whether agent tools can be offered. This requires agent mode, both sandbox enable switches, and a selected workspace. If enabled, it adds the agent system prompt only when the reconstructed history has no system message. Tool schemas are supplied for file and shell tools; web schemas are added only when web access checks pass. The API client rejects calls to unadvertised tools. The runtime permission layer still checks every accepted call.
 5. Resolves the model context window using the top-level `context_window` override first, then exact `context.model_windows` provider/model overrides, or a visibly assumed 128,000-token default for every model; there is no built-in per-model table. It reserves 8,192 output tokens, 2,048 tool tokens, and 5% safety headroom. Each request is budgeted from its own estimate; provider-reported prompt usage is shown in the footer but does not change the budget.
-6. Spawns background context preparation, followed by `ApiClient::stream_request`, with a bounded 64-event stream channel and a separate bounded context-update channel. The UI stays responsive during summarization and `Esc` aborts the entire task. Each backend still checks the actual serialized body against the separate 8 MiB limit. Configured reasoning effort remains attached to ordinary agent requests and their retries.
+6. Spawns background context preparation, followed by `ApiClient::stream_request`, with a bounded 64-event stream channel and a separate bounded context-update channel. The UI stays responsive during summarization and `Esc` aborts the entire task. Configured reasoning effort remains attached to ordinary agent requests and their retries.
 
 ### Request-only compaction
 
 `context.rs` keeps the saved transcript separate from the API projection. Optional serde-defaulted session metadata stores one rolling summary and an original-message cursor at a user turn or the start of a complete tool round. Request reconstruction skips covered messages, pins the latest user request even when its older tool rounds were covered, retains active system messages, and places summary notes in an explicitly fallible reference user/assistant exchange. Notes never become trusted system instructions.
 
-Budget checks run before every request, including agent continuation after tool results. The fast path keeps the request unchanged. Above the threshold, older tool-result bodies outside the protected recent tail become explicit omission markers; calls, result IDs and provider signatures remain paired. The protected tail is token-budgeted and always includes the latest user request and the latest complete tool round. A task that cannot fit stops with an actionable error rather than silently losing active work.
+Budget checks run before every request, including agent continuation after tool results. The fast path keeps the request unchanged. Above the threshold, older tool-result bodies outside the protected recent tail become explicit omission markers. If necessary, the projection then abbreviates large `write_file` bodies, starting with the largest argument sets and stopping when the request fits. It replaces only `content` with a labeled byte count. The path, call ID and result remain paired. A signature can cover the entire assistant turn, so signed batches stay intact. Saved history keeps the exact arguments. These abbreviated calls are never executed. The protected tail is token-budgeted and always includes the latest user request and the latest complete tool round. If the current task still exceeds the budget, the app stops and explains how to adjust the window.
 
-If pruning is insufficient, one summary call folds older tasks and the previous notes together. It sees the unpruned older history, with each tool result clipped to a 1,500-byte excerpt so test results and failures can be kept. It uses the same model, no tools, automatic reasoning defaults, a 2,048-token output cap, a 32 KiB text bound, and a 120-second deadline, without retry. The summary request itself must fit its input budget. Only successful complete notes and a verified final projection can advance the cursor. The app saves metadata independently of original messages, rolling it back in memory if persistence fails. A failed summary ends the request with an error that includes its cause, for automatic and manual compaction alike; prior notes and history are unchanged and no reduced request is sent.
+If pruning is insufficient, one summary call folds older tasks and the previous notes together. It sees older history with tool results clipped to 1,500 bytes each, so test results and failures can be kept. The summary prompt is plain transcript text and abbreviates file bodies over 1,500 bytes without changing any signed calls in storage. It uses the same model, no tools, automatic reasoning defaults, a 2,048-token output cap, a 32 KiB text bound, and a 120-second deadline, without retry. The summary request itself must fit its input budget. Only successful complete notes and a verified final projection can advance the cursor. The app saves metadata independently of original messages, rolling it back in memory if persistence fails. A failed summary ends the request with an error that includes its cause, for automatic and manual compaction alike; prior notes and history are unchanged and no reduced request is sent.
 
-Provider context-limit rejections before output use a typed error and permit one further compact-and-retry attempt: the retry compacts again from the same saved history and earlier notes, forcing a summary even though the estimate fit, and its error never suggests `/compact`. Normal output is capped to the reserved output capacity by each adapter. A summary/update channel carries only aggregate reports and reference notes for persistence; diagnostics show counts, cost and elapsed time, never conversation contents. The footer distinguishes provider-reported prompt usage from estimates and marks assumed windows, pruning and compaction.
+A provider context rejection before output or a converted request over 8 MiB permits one retry. The retry abbreviates the remaining large unsigned writes in the outgoing request, even when there is only one tool round. If there are no such writes, the app attempts a summary from the original history and prior notes. Chat requests without `write_file` use the 8,192-token output limit. When the tool is offered, OpenAI-compatible, Gemini and native Ollama requests leave the limit to the provider. The Anthropic adapter supplies its model-specific maximum and requests eager input streaming for `write_file`. The input estimate still reserves 8,192 tokens. Actual output may be shorter or longer. A separate channel carries aggregate reports and reference notes for persistence. Context diagnostics show counts, cost and elapsed time without conversation contents. The footer distinguishes provider-reported prompt usage from estimates and marks assumed windows, pruning and compaction.
 
-## API orchestration and provider adapters
+## API orchestration and provider protocols
 
-`api::types` defines provider-neutral `Message`, `Role`, `CompletionRequest`, `ReasoningEffort`, `ToolDefinition`, `ToolCall`, `TokenUsage`, `Failure`, and `StreamEvent`. A backend translates one request into its vendor dialect and sends back text deltas, completed tool calls, notices, retry state, or errors. `ApiClient` owns the retry policy; provider adapters only report how an attempt failed. No request is ever sent to a model the user did not select.
+`ApiClient` uses `GenaiBackend` for every chat request, tool follow-up and summary. The request, tool definitions, progress and final outcome use chatTUI's own types. A provider attempt returns `Result<CompletedTurn, Failure>`. A successful `CompletedTurn` contains ordered tool calls and optional token usage. The backend buffers calls until the provider confirms completion.
 
 ### One send
 
-`ApiClient` sends to the selected model only. On a transient failure it makes up to three attempts, using short exponential delays with clock-derived jitter, and announces each retry. Every other failure ends the request with a visible error; the user can choose another model with `/model`. An active response is governed by the backend's progress-idle timeout rather than a blanket whole-request timeout.
-
-Failure classes are:
-
-| Class | Typical causes | Orchestration |
-| --- | --- | --- |
-| `Transient` | Connection/header/stream failure before output, idle gap before output, HTTP 408/429/5xx, a "busy/overloaded" message. | Retry the same model up to three attempts, then report the error. |
-| `ContextLimit` | Provider context/request rejection before output. | Return a typed error; the app permits one compact-and-retry attempt. |
-| `Fatal` | Rejected credentials, a rejected request or unknown/inaccessible model (e.g. HTTP 400/403/404), serialized request cap, malformed protocol data, or stream failure after output began. | End the send with a visible error. |
-
-Backends must not expose executable tool calls until that model attempt completes successfully. Once a backend has emitted answer text, a later stream failure is fatal so a retry cannot splice a second answer into the first. Tool calls are buffered per attempt and discarded on failure.
+1. The backend streams provisional text and reasoning. Once either appears, the client never retries that request. The app can start a new turn with feedback on truncated tool calls.
+2. Before output, `Transient` and `RetryAfter` failures allow up to three total attempts on the same model. Backoff uses jitter and a supplied delay is capped at eight seconds. A context-limit error lets the context job compact and retry once. HTTP 401 and 403, permission failures and exhausted quota stop the send. An explicit `x-should-retry: false` suppresses transient retries. Throttling and overloaded responses can retry before output. Cancellation stops retries. Summary errors report a category without showing provider payloads.
+3. After completion, `ApiClient` validates the whole batch against the exact tools offered on that request. Checks include unique nonempty IDs, size limits, complete JSON objects, required fields, allowed names and value types, and web request syntax. A single invalid call prevents the entire batch from executing. Summary calls reject all tools.
+4. The app saves the assistant message and all tool requests, including provider signatures, before starting a tool round. If the save fails, no tool runs. The usual sandbox and approval checks still apply.
 
 ### Wire protocols
 
-| Backend | Request and authentication | Response behavior |
+| Protocol | Request and authentication | Required finish |
 | --- | --- | --- |
-| OpenAI-compatible (`openai_compatible.rs`) | `POST {base_url}/chat/completions`, bearer key; model listing via `GET {base_url}/models`. Custom gateways use this adapter. `reasoning_effort` is omitted for `auto`; other levels map to the OpenAI-style field, including `off` as `none`. | Parses OpenAI-style SSE deltas, reasoning fields, and indexed tool-call fragments. Reasoning fields are sent as separate reasoning events, never mixed into the answer text. Supports gateways returning complete `message.tool_calls` instead of deltas. Calls are emitted after `[DONE]`, or a clean close with a completion reason. |
-| Anthropic (`anthropic.rs`) | `POST {base_url}/messages`, `x-api-key`, `anthropic-version: 2023-06-01`; system content is a top-level field, `max_tokens` defaults to 8192 for chat and 2048 for summaries, and tools become Anthropic tool definitions. Explicit `off` sends disabled thinking. `low`/`medium`/`high` omit temperature and use a fixed thinking budget (1,024/2,048/4,096 tokens) on Claude 4.5 model IDs, which reject adaptive thinking, and adaptive thinking with `output_config.effort` on Claude 4.6 model IDs. Other model IDs reject explicit effort. Thinking blocks stored with a tool call are replayed unmodified before it, as the API requires. | Reads content-block text, thinking deltas and incremental tool JSON. Thinking text streams as separate reasoning events and counts as progress for the idle timeout. The thinking blocks (including redacted ones) before each `tool_use` are kept verbatim in that call's signature. Tool calls are published only after clean message completion; missing `message_stop` with tool activity is an error. |
-| Gemini (`gemini.rs`) | `POST {base_url}/models/{model}:streamGenerateContent?alt=sse`, `x-goog-api-key`; system instruction, `contents`, and function declarations use Gemini shapes. `gemini-2.5-flash` uses thinking budgets (off: 0; low/medium/high: 1,000/2,000/8,000); `gemini-2.5-pro` uses those budgets but cannot disable reasoning. Gemini 3+ maps off/low/medium/high to `minimal`/`low`/`medium`/`high` thinking levels. Other model families reject explicit effort rather than guessing. | Handles cumulative text frames, skips `thought: true` parts, collects function calls, and preserves opaque `thoughtSignature` values for replay. Calls are published only on a clean completion marker. |
+| OpenAI-compatible | `POST /chat/completions` with a bearer key. Direct OpenAI requests set `store: false`. Custom gateways keep their configured endpoint. | `stop` with answer text or `tool_calls` with calls, followed by `[DONE]`. A custom gateway may close cleanly after `stop` with nonblank answer text and no tool calls. |
+| Anthropic | `POST /messages` with `x-api-key`. Tool replay includes signed and redacted thinking blocks where present. | `end_turn` or `stop_sequence` for text, `tool_use` for calls. The stream must end with `message_stop`. |
+| Gemini | `POST /models/{model}:streamGenerateContent?alt=sse` with `x-goog-api-key`. Gemini 3 and later require a signature on the first call of each batch since the latest user prompt. Earlier tool rounds can come from a different provider. Compatible signatures are replayed when present. | `STOP`. Incomplete or ambiguous calls are rejected. |
+| Native Ollama | `POST /api/chat` with an optional bearer key. | The SDK must report `stop`. |
 
-The shared `SseReader` incrementally frames `data:` lines, retains partial lines between network chunks, flushes a final unterminated line, and bounds a line at 2 MiB. Backends skip unparseable JSON data lines; they are not progress, so a stream of only junk still ends at the idle timeout. Model-list and error bodies are separately bounded at 1 MiB and read with time limits.
+For model discovery, the backend sends a separate `GET /models` request to the configured OpenAI-compatible, Anthropic or Gemini endpoint, or `GET /api/tags` to Ollama. Users can enter a model ID directly if listing fails.
+
+### genai integration
+
+`Cargo.toml` pins `genai` to `=0.8.0-alpha.2`. The SDK serializes requests, decodes provider streams and assembles tool calls. chatTUI checks incoming frames and validates the final result. The SDK target binds the selected protocol, endpoint, authentication and literal model ID. Model names that the SDK would reinterpret can be rejected. There is no automatic fallback to another adapter or model.
+
+- Only OpenAI-compatible chat and summary requests support a query string in the base URL. The other protocols reject a query that could be lost during URL construction.
+- OpenAI-compatible endpoints must send tool calls in `delta.tool_calls`. chatTUI expects a single choice and rejects `message.tool_calls` snapshots, malformed deltas and ambiguous call identities.
+- Anthropic SSE event names must agree with the JSON type. Content blocks open and close in order, and each delta must match the current block. Text blocks start empty and tool blocks start with an empty input object. The SDK assembles the streamed JSON before validation. Raw frame checks bound cumulative signature data, including redacted thinking, even when the model produces no tool calls.
+- For an interrupted OpenAI-compatible tool batch, `TruncatedTools` carries only the IDs and names. The client checks that the tools were offered. The app saves the partial answer, `{}` placeholders and error results, then requests complete calls through the usual agent failure limits. These placeholders never enter the execution queue. Cancellation, explicit provider errors and ambiguous batches bypass this recovery.
+- Gemini text is incremental, including repeated fragments and newlines. The backend accepts one candidate and requires whole function calls. It rejects partial arguments, duplicate IDs and malformed parts. A finish-only candidate can carry usage.
+- Native Ollama can stream separate calls with distinct explicit IDs. Calls without IDs must arrive in a single frame because later snapshots could repeat earlier calls.
+- The SDK accumulates the response for the final outcome. It can buffer an error body or frame before chatTUI checks the size. The 8 MiB SDK request check applies to the converted request and model ID before final protocol serialization. Actual wire size and peak memory can be larger.
+
+Evidence for this integration comes from local fixtures and loopback tests only. To upgrade, change the exact pin and lockfile together. Review changes in endpoint routing, request bodies, signatures, finish reasons and tool replay. Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo build --release`.
 
 ## Stream events and transcript updates
 
-The app drains available `StreamEvent`s on each UI tick:
+Each UI tick drains the bounded `StreamEvent` channel. `Delta` and `Reasoning` extend separate buffers with a combined 2 MiB cap. `Notice` adds a transcript row and `Retry` starts the countdown. New output or the end of a request clears the countdown.
 
-- `Delta` appends to the live assistant buffer. A 2 MiB response cap stops the request and discards pending calls if exceeded.
-- `ToolCall` is validated for count, ID/name length, argument/signature size, duplicate IDs, and aggregate request size before it is accepted. Invalid JSON arguments are marked as truncated so the user and model receive an explicit tool error instead of running a call with guessed arguments.
-- `Notice` becomes a transcript notice, including retries and history repair.
-- `Retry` creates a countdown state for the status row; new content or request end clears it.
-- `Error` commits any partial assistant text, ends streaming, clears pending calls and agent health state, then adds a visible error cell.
-
-After a clean channel close, pending tool calls cause the assistant turn, full tool-call records, arguments, and provider signatures to be persisted before execution. If saving that intent fails, none of those tools run; error results are recorded where possible. Without pending calls, the app commits the accumulated response as an assistant message and ends the run.
-
-When the channel closes, the app checks how the stream task ended. A task that crashed ends the request with a visible error, like an `Error` event, instead of looking like a clean close.
+When the progress channel closes, the app polls the request task until it finishes. Only a successful task result can supply token usage and validated calls. Missing results, crashes or provider errors preserve partial output and report a visible error. Interruption discards any unconsumed result. An oversized response also discards the whole tool batch.
 
 `finish_partial` takes the live reasoning and answer, pushes a reasoning cell and an answer cell as present, and saves one assistant message with the answer as `content` and the reasoning in its own `reasoning` field. A reasoning-only turn has empty content. After interruption, normal completion, or an error, reasoning remains a completed block that collapses by default and respects the current `Ctrl+R` expansion setting. Any partial answer remains visible.
 
 ## Agent tools, permissions, and execution
 
-The model-facing tool registry contains seven tools: `read_file`, `write_file`, `edit_file`, `list_files`, `bash`, `web_search`, and `fetch_url`. `ToolKind` maps them to read, write, edit, shell, or web capabilities. Tool schemas are converted into OpenAI-compatible function tools, Anthropic tool definitions, or Gemini function declarations.
+The model-facing tool registry contains seven tools: `read_file`, `write_file`, `edit_file`, `list_files`, `bash`, `web_search`, and `fetch_url`. `ToolKind` maps them to read, write, edit, shell, or web capabilities. The backend passes the tool names, descriptions and parameter schemas to `genai` for conversion to the selected protocol. Anthropic requests use `chattui_web_search` because the SDK reserves `web_search` for hosted search. chatTUI restores the local name before validation, approval and storage.
 
 Before execution, the app checks that agent tools are still enabled and that a target exists. Web calls also pass web-access checks and strict local argument/URL parsing before they can be shown for approval. The executor repeats capability checks, parses JSON strictly, and refuses unknown tool names. Approval does not override a mode that forbids a capability: for `ask-before-*` modes it changes only that approved call's execution copy into the corresponding allowing mode.
 
@@ -205,8 +209,8 @@ The sensitive-name policy applies to all workspace-relative components: dotenv-s
 | Operation | Behavior and limits |
 | --- | --- |
 | `read_file` | UTF-8 regular files up to 1 MiB. Returns numbered windows, default 250 lines and maximum 1000, from a 1-based offset. Individual displayed lines are clipped at 1000 characters; output is capped at 20,000 bytes. |
-| `write_file` | Creates parents, checks workspace containment again, and replaces atomically using a unique same-directory temporary file, flush/sync, and rename. Content is capped at 1 MiB. Link/non-file targets and multiply linked existing files are refused. |
-| `edit_file` | Reads a bounded file, requires a nonempty exact `old_string` appearing exactly once, applies one replacement, then uses the same atomic write path. |
+| `write_file` | Creates parents, checks workspace containment again, and replaces atomically using a unique same-directory temporary file, flush/sync, and rename. No separate file-size limit applies. A 64 KiB buffer validates UTF-8 and counts lines in existing files before replacement. Link/non-file targets and multiply linked existing files are refused. |
+| `edit_file` | Limits both the original and replacement file to 1 MiB, requires a nonempty exact `old_string` appearing exactly once, applies one replacement, then uses the same atomic write path. |
 | `list_files` | Lists one directory, sorts entries, labels files/directories, hides sensitive names, and caps at 1000 entries and approximately 20,000 output bytes. |
 
 ### Shell tool
@@ -241,7 +245,7 @@ After persisting a tool-bearing assistant message, the app creates a `ToolRound`
 
 When all calls in a round finish, the app applies health guards:
 
-1. Identical rounds are fingerprinted from sorted tool names and arguments. Three identical failing rounds in sequence stop the agent.
+1. Rounds with errors are fingerprinted from sorted tool names and arguments. A successful round clears the fingerprint. Three identical failing rounds in sequence stop the agent.
 2. Four consecutive rounds in which every call failed stop the agent.
 
 There is no fixed round limit: a run that keeps making progress continues until the model stops calling tools or the user presses `Esc`.
@@ -256,7 +260,7 @@ Reasoning is stored in the assistant message's optional `reasoning` field, apart
 
 History is plain JSON on disk, not encrypted. It contains conversation text and tool arguments/results, which may include workspace-derived data and web queries/results.
 
-Every session mutation saves a compact (unindented) full JSON snapshot; re-selecting the open conversation saves nothing. Saves run on the terminal thread, so a large history makes each save slower. Two chatTUI instances sharing one `~/.chatTUI` overwrite each other's history: the last save wins. The history file is limited to 64 MiB on load and save. Saves (and `/context` config writes) use one shared helper that creates a unique same-directory temporary file with restrictive Unix permissions, preserve existing target permissions when possible, write and sync it, atomically rename it over the snapshot, then sync the parent directory on Unix. Incomplete temporary files are removed on error. A corrupt JSON history is hard-linked to a unique `sessions.json.corrupt-*` name before the original is removed and a fresh session is created; if preservation fails, startup fails rather than overwriting the only copy. Oversized history fails startup with an instruction to archive it.
+Every session mutation saves a compact (unindented) full JSON snapshot; re-selecting the open conversation saves nothing. Saves run on the terminal thread, so a large history makes each save slower. Two chatTUI instances sharing one `~/.chatTUI` overwrite each other's history: the last save wins. The history file is limited to 64 MiB on load and save. History, context settings and remembered model choices share an atomic writer. It creates a unique temporary file in the same directory, preserves existing permissions where possible and restricts new files on Unix. It writes and syncs the data, atomically replaces the destination, then syncs the parent directory on Unix. Incomplete temporary files are removed on error. A corrupt JSON history is hard-linked to a unique `sessions.json.corrupt-*` name before the original is removed and a fresh session is created; if preservation fails, startup fails rather than overwriting the only copy. Oversized history fails startup with an instruction to archive it.
 
 User messages are saved before a request but a failed save does not stop ordinary chat. Assistant partials and tool results are saved as they are committed. Tool intents have a stricter ordering: the assistant tool-call record must save successfully before execution begins, preventing an unrecorded side effect. Save failures are surfaced in transcript cells and the app notes that unsaved changes remain only in memory.
 
@@ -264,11 +268,13 @@ User messages are saved before a request but a failed save does not stop ordinar
 
 The root layout (`ui::render`) renders a scrollable transcript above the bottom pane. The bottom pane can contain slash suggestions, a working/approval/thinking/retry status row, a growing composer, and a context footer. The footer shows the active model and configured reasoning effort on the left and the context summary on the right. A full-screen overlay takes precedence over the approval card; closing it reveals the pending approval again.
 
-The transcript is rebuilt from `Cell` values and the in-flight response on each drawn frame; only the visible rows are passed to the widget, so very long transcripts scroll correctly. The process directory shown in the header is read once. Its header displays app version, provider/model, current process directory, and sandbox target state. User turns use a prompt prefix; assistant turns are parsed with `pulldown-cmark` and rendered as headings (H1/H2 underlined), paragraphs that keep single line breaks, bullet and numbered lists with nested indents, quotes, inline emphasis/strikethrough/code, links (label only), and code boxes exactly as wide as the transcript (tabs shown as four spaces). The copy-code overlay extracts code blocks with the same parser, so ``` and ~~~ fences and longer fences around nested ones are handled the same way in both. Long words are hard-split by terminal cells, never inside a grapheme. Errors, notices, tool calls, and tool results have compact distinct styles. Successful file-read results are hidden from the visible transcript because the model already receives them in context; errors retain several lines.
+Outside a drag, each drawn frame builds transcript rows from `Cell` values and the in-flight response, retaining only visible rows. A write cell keeps the call ID, path and line count so redraws avoid parsing the full file body. The process directory shown in the header is read once. Its header displays app version, provider/model, current process directory, and sandbox target state. User turns use a prompt prefix; assistant turns are parsed with `pulldown-cmark` and rendered as headings (H1/H2 underlined), paragraphs that keep single line breaks, bullet and numbered lists with nested indents, quotes, inline emphasis/strikethrough/code, links (label only), and code boxes exactly as wide as the transcript (tabs shown as four spaces). The copy-code overlay extracts code blocks with the same parser, so ``` and ~~~ fences and longer fences around nested ones are handled the same way in both. Long words are hard-split by terminal cells, never inside a grapheme. Errors, notices, tool calls, and tool results have compact distinct styles. Successful file-read results are hidden from the visible transcript because the model already receives them in context; errors retain several lines.
 
-Reasoning arrives from providers as its own stream event and is kept in a separate buffer, so the answer text is never searched for tags. Local reasoning models that write `<think>…</think>` at the very start of their answer are handled too: only leading blocks count as reasoning, and a `<think>` later in an answer stays plain text. A live block animates and shows only a short tail; completed blocks collapse to a "Thought for 12 seconds", "Thought for 2 minutes 5 seconds" or "Thought for 1 hour 15 minutes" summary, timed from the first reasoning token until the answer starts (or until the turn ends) and saved with the message as `reasoning_secs`; chats saved before 0.2.18 have no time and show just "Thought". `Ctrl+R` toggles completed blocks. The status row shows only `Thinking (elapsed • esc to interrupt)`, without the reasoning text. Gemini's explicit thought parts are skipped.
+`ui::selection::Selection` belongs to the terminal loop. Each row records its selectable spans and whether it continues a wrapped line. Rendering and extraction walk the same visible grapheme cells. During a drag, the viewport stays fixed while the app continues receiving stream events. Reverse video marks the selection even with `NO_COLOR`. Releasing the left button copies in reading order, joins soft wraps and excludes prompt gutters, code borders and generated padding. Clicks and blank selections do nothing. Keys, paste, scrolling, resize, focus loss, overlays and approvals cancel a drag. A drag must start in the transcript.
 
-Overlays cover shortcuts, conversation history, code blocks, model catalog, providers, reasoning effort, tool details, and approval. They render as centered cards over the current screen; opening one gives it keyboard priority until it closes. The effort card displays all five choices and marks the current configured value as active. History can select and delete sessions; deleting needs `d` twice on the same row. code blocks can be extracted from completed and in-flight assistant text. Clipboard work first tries native clipboard programs on a worker with per-command and total time budgets. If none succeeds, it sends OSC 52 from the terminal loop (with tmux/screen wrappers when needed); that fallback is reported as unverified. Tool details are derived from transcript cells and expose write/edit summaries, list results, web activity, and shell command/output without duplicating separate state. A non-empty `NO_COLOR` environment variable removes all colours from the drawn screen.
+Reasoning arrives from providers as its own stream event and is kept in a separate buffer, so the answer text is never searched for tags. Local reasoning models that write `<think>…</think>` at the very start of their answer are handled too: only leading blocks count as reasoning, and a `<think>` later in an answer stays plain text. A live block animates and shows only a short tail; completed blocks collapse to a "Thought for 12 seconds", "Thought for 2 minutes 5 seconds" or "Thought for 1 hour 15 minutes" summary, timed from the first reasoning token until the answer starts (or until the turn ends) and saved with the message as `reasoning_secs`; chats saved before 0.2.18 have no time and show just "Thought". `Ctrl+R` toggles completed blocks. The status row shows only `Thinking (elapsed • esc to interrupt)`, without the reasoning text.
+
+Overlays cover shortcuts, conversation history, code blocks, model catalog, providers, reasoning effort, and approval. They render as centered cards over the current screen; opening one gives it keyboard priority until it closes. The effort card displays all seven choices and marks the current configured value as active. History can select and delete sessions; deleting needs `d` twice on the same row. Code blocks can be extracted from completed and in-flight assistant text. Selections and code blocks share a clipboard worker with per-command and total time budgets. When no native clipboard program succeeds, or over SSH, the terminal loop sends OSC 52 for up to 100,000 bytes with tmux/screen wrappers when needed. This fallback is unverified. Selection feedback expires from the footer after three seconds. Code copies keep their transcript notices. A non-empty `NO_COLOR` environment variable removes all colours from the drawn screen.
 
 Shared UI helpers use grapheme-aware terminal cell widths, wrapping, clipping, borders, and elapsed-time formatting so non-ASCII text and narrow terminals fit the layout.
 
@@ -277,22 +283,22 @@ Shared UI helpers use grapheme-aware terminal cell widths, wrapping, clipping, b
 | Resource | Limit or behavior |
 | --- | --- |
 | Composer and paste | 1 MiB of UTF-8 bytes. |
-| Serialized provider request | 8 MiB maximum per backend request. |
-| Model answer text | 2 MiB maximum in the app response buffer. |
+| Provider request | 8 MiB for the converted SDK request and model ID before final protocol serialization. |
+| Model answer and reasoning | 2 MiB combined in the app. |
 | Tool calls per assistant turn | 32. |
-| One tool argument JSON string | 2 MiB. |
-| Provider HTTP error/model-list body | 1 MiB. |
-| SSE line | 2 MiB. |
+| Tool batch | 8 MiB including encoded arguments, names, IDs and signatures. Each signature and each non-`write_file` argument string is limited to 2 MiB. |
+| Provider HTTP errors and model lists | 1 MiB. The SDK can buffer error bodies before this check. |
+| SDK frame | 8 MiB when `write_file` is offered, 2 MiB otherwise. The SDK can buffer frames before this check. |
 | Tool output | 20,000 bytes; shell stdout and stderr are independently captured with caps before formatting. |
 | Session history | 64 MiB on disk. |
 | Web body/output | 512 KiB body, 12 KiB returned text, 15-second end-to-end deadline. |
 | Shell | 300-second default hard timeout, at least one second after configuration clamping; Unix process group is killed at timeout. |
 
-The API stream intentionally has no fixed total duration if it continues making progress. The app also does not persist provider configuration changes, manage API keys in an OS keychain, or enforce shell read confinement to the selected workspace.
+The API stream intentionally has no fixed total duration if it continues making progress. The app does not manage API keys in an OS keychain or confine shell reads to the selected workspace.
 
 ## Build and test shape
 
-This is the `chat-tui` `0.2.20` Rust 2021 Cargo binary. `Cargo.toml` declares Tokio, reqwest with Rustls, crossterm, ratatui, serde/serde_json, HTML parsing, Markdown parsing (`pulldown-cmark`, without its default features), Unicode width/segmentation, and supporting libraries. Provider HTTP uses Rustls rather than a system OpenSSL backend. The release profile enables LTO, one codegen unit, and symbol stripping; panics unwind. Tests are colocated with modules under `#[cfg(test)]`; they exercise the state machine, API adapters and parsing, history, sandbox behavior, terminal rendering, and Linux isolation paths. The `http` dev dependency supports in-memory HTTP response tests for web handling.
+This is the `chat-tui` `0.2.21` Rust 2021 Cargo binary. `Cargo.toml` declares Tokio, genai, reqwest with Rustls, crossterm, ratatui, serde/serde_json, HTML parsing, Markdown parsing (`pulldown-cmark`, without its default features), Unicode width/segmentation, and supporting libraries. Provider HTTP uses Rustls rather than a system OpenSSL backend. The release profile enables LTO, one codegen unit, and symbol stripping; panics unwind. Tests are colocated with modules under `#[cfg(test)]`; they exercise the state machine, the genai integration, history, sandbox behavior, terminal rendering, and Linux isolation paths. The `http` dev dependency supports in-memory HTTP response tests for web handling.
 
 Reasoning regression tests cover Esc priority, task abortion and queued-event disposal, preservation of reasoning and partial answers, repeated interruption, and reasoning-only completion/error paths. Replay tests check omission of empty assistant turns while retaining tool calls, signatures, and literal user/tool content. Ratatui `TestBackend` assertions exercise interruption followed by transcript reconstruction, confirm that the live thinking indicator disappears, and verify default collapse and the `Ctrl+R` expansion preference.
 
@@ -300,22 +306,24 @@ Reasoning regression tests cover Esc priority, task abortion and queued-event di
 
 | Path | Main contents |
 | --- | --- |
-| `src/main.rs` | Entry point, event loop, keyboard dispatch, terminal lifecycle. |
+| `src/main.rs` | Entry point, event loop, keyboard and mouse dispatch, terminal lifecycle. |
 | `src/context.rs`, `src/app/context.rs` | Request budgets, projection and summaries; background preparation, persisted compaction metadata and footer usage state. |
 | `src/config.rs` | Configuration, providers, environment resolution, timeout parsing, and config-file precedence. |
 | `src/paths.rs` | Resolves the shared `~/.chatTUI` per-user data directory. |
 | `src/app/mod.rs` | `App`, transcript cell/state types, defaults, interruption and persistence reporting. |
 | `src/app/commands.rs` | Slash commands, submit dispatch, runtime toggles. |
 | `src/app/composer.rs` | Cursor-aware editing, paste, prompt recall. |
-| `src/app/models.rs`, `src/app/providers.rs` | Model catalog/default resolution and provider selection. |
-| `src/app/overlay.rs` | Overlay state actions, session selection, code extraction, clipboard task handling, tool details. |
+| `src/app/models.rs`, `src/app/providers.rs` | Model catalog, explicit model choice and provider selection. |
+| `src/app/overlay.rs` | Overlay state actions, session selection, code extraction, clipboard task handling. |
 | `src/app/streaming.rs` | Request preparation, stream event consumption, tool approvals/execution, history repair, agent loop. |
 | `src/api/client.rs`, `src/api/error.rs`, `src/api/types.rs` | Shared chat types, same-model retry orchestration, failure policy. |
-| `src/api/sse.rs`, `src/api/providers/` | SSE framing and OpenAI-compatible, Anthropic, and Gemini adapters. |
-| `src/tools/mod.rs` | Tool registry, schemas, and provider schema conversions. |
+| `src/api/providers/mod.rs` | Provider protocols, timeout policy and reasoning effort validation. |
+| `src/api/providers/genai/` | Chat and summary requests, model discovery, stream checks and tool replay. |
+| `src/tools/mod.rs` | Tool registry and parameter schemas. |
 | `src/tools/web/` | URL/search validation, public DNS pinning, HTTPS transport, HTML/text extraction, Bing search. |
 | `src/sandbox/permissions.rs` | Capability classes and configured permission modes. |
 | `src/sandbox/mod.rs`, `src/sandbox/os_isolation.rs` | Workspace tools, file/process controls, shell supervision, Landlock and seccomp. |
 | `src/session/manager.rs` | Session model, loading, quarantine, atomic history save. |
+| `src/ui/selection.rs` | Visible rows, drag state, highlighting and grapheme-aware copy extraction. |
 | `src/ui/` | Screen layout, composer, transcript, markdown, reasoning/status rows, overlays, theme helpers. |
 | `src/code.rs`, `src/clipboard.rs` | Fenced-code extraction and clipboard fallbacks. |

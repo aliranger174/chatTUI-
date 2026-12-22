@@ -176,6 +176,10 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if let Some(message) = app.copy_feedback().filter(|_| !app.quit_primed()) {
+        frame.render_widget(Paragraph::new(message).fg(theme::ACCENT), area);
+        return;
+    }
     let right = vec![Span::styled(
         theme::clamp_text(
             &app.context_summary(),
@@ -202,7 +206,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             .saturating_sub(theme::cell_width(separator))
             .saturating_sub(theme::cell_width(effort))
             .saturating_sub(theme::cell_width(trailing_hint));
-        let model = theme::clamp_text(&app.config.model, model_width);
+        let model = theme::clamp_text(app.model_label(), model_width);
         let mut left = vec![
             Span::styled(prefix, theme::dim()),
             Span::styled(model, Style::new().fg(theme::ACCENT)),

@@ -1,4 +1,4 @@
-//! Clipboard support for copying code blocks.
+//! Clipboard support for transcript selections and code blocks.
 //!
 //! Strategy: copy through a real system-clipboard utility whenever one works
 //! (its exit status proves the bytes landed), and only then fall back to the
@@ -55,7 +55,7 @@ pub fn finish_copy(text: &str, system: Option<String>) -> Result<CopyOutcome> {
         }
     }
     if text.len() > MAX_OSC52_BYTES {
-        bail!("code block is too large for the terminal clipboard fallback; install a system clipboard tool or copy a smaller block");
+        bail!("text is too large for OSC 52 — install a system clipboard tool or copy less text");
     }
     write_osc52(text, &env)?;
     Ok(osc52_outcome(&env))

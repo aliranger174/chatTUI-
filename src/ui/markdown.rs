@@ -3,11 +3,12 @@
 //! blockquotes, inline emphasis and code, link labels, and shaded code boxes.
 //! Line breaks inside a paragraph are kept, as chat models expect.
 
+use crate::ui::selection::Row;
 use crate::ui::theme::{self, wrap_styled};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use ratatui::prelude::*;
 
-pub fn render(src: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn render(src: &str, width: usize) -> Vec<Row> {
     let mut renderer = Renderer {
         width,
         ..Renderer::default()
@@ -44,7 +45,7 @@ struct ListLevel {
 #[derive(Default)]
 struct Renderer {
     width: usize,
-    out: Vec<Line<'static>>,
+    out: Vec<Row>,
     spans: Vec<Span<'static>>,
     open: Vec<Open>,
     lists: Vec<ListLevel>,
@@ -86,7 +87,8 @@ impl Renderer {
                 self.flush();
                 self.gap();
                 let rule = "─".repeat(24.min(self.width.max(1)));
-                self.out.push(Line::styled(rule, theme::dim()));
+                self.out
+                    .push(Row::decoration(Line::styled(rule, theme::dim())));
             }
             _ => {}
         }
@@ -254,24 +256,32 @@ impl Renderer {
         }
         let (first, cont) = self.prefixes();
         let spans = std::mem::take(&mut self.spans);
-        self.out.extend(wrap_styled(spans, self.width, first, cont));
+        self.out.extend(Row::wrapped(
+            wrap_styled(spans, self.width, first, cont),
+            true,
+        ));
         self.marker = None;
     }
 
     /// One blank line between blocks, never two and never at the top.
     fn gap(&mut self) {
-        if self.out.last().is_some_and(|line| theme::line_width(line) > 0) {
-            self.out.push(Line::from(""));
+        if self
+            .out
+            .last()
+            .is_some_and(|line| theme::line_width(&line.line) > 0)
+        {
+            self.out.push(Line::from("").into());
         }
     }
 
     fn code_box(&mut self, lang: &str, code: &str) {
-        self.out.push(code_header(lang, self.width));
+        self.out
+            .push(Row::decoration(code_header(lang, self.width)));
         let code = code.strip_suffix('\n').unwrap_or(code);
         for line in code.split('\n') {
             self.out.extend(code_body(line, self.width));
         }
-        self.out.push(code_footer(self.width));
+        self.out.push(Row::decoration(code_footer(self.width)));
     }
 }
 
@@ -302,7 +312,7 @@ fn code_header(lang: &str, width: usize) -> Line<'static> {
 /// One code line inside the box: `│ code… │` on a shaded band, `width` cells
 /// wide. Tabs become four spaces (a raw tab jumps past the border); long
 /// lines wrap inside the band.
-fn code_body(line: &str, width: usize) -> Vec<Line<'static>> {
+fn code_body(line: &str, width: usize) -> Vec<Row> {
     let shade = Style::new().bg(Color::DarkGray);
     let band = width.saturating_sub(4).max(1);
     let rows = wrap_styled(
@@ -312,13 +322,14 @@ fn code_body(line: &str, width: usize) -> Vec<Line<'static>> {
         Span::raw(""),
     );
     rows.into_iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             let pad = band.saturating_sub(theme::line_width(&row));
             let mut spans = vec![Span::styled("│", theme::dim()), Span::styled(" ", shade)];
             spans.extend(row.spans);
             spans.push(Span::styled(" ".repeat(pad + 1), shade));
             spans.push(Span::styled("│", theme::dim()));
-            Line::from(spans)
+            Row::inset(Line::from(spans), 2, 2, index > 0)
         })
         .collect()
 }
@@ -337,11 +348,12 @@ fn code_footer(width: usize) -> Line<'static> {
 mod tests {
     use super::*;
 
-    fn plain(lines: &[Line<'static>]) -> Vec<String> {
+    fn plain(lines: &[Row]) -> Vec<String> {
         lines
             .iter()
             .map(|line| {
-                line.spans
+                line.line
+                    .spans
                     .iter()
                     .map(|span| span.content.as_ref())
                     .collect::<String>()
@@ -349,10 +361,10 @@ mod tests {
             .collect()
     }
 
-    fn span<'a>(lines: &'a [Line<'static>], text: &str) -> &'a Span<'static> {
+    fn span<'a>(lines: &'a [Row], text: &str) -> &'a Span<'static> {
         lines
             .iter()
-            .flat_map(|line| line.spans.iter())
+            .flat_map(|line| line.line.spans.iter())
             .find(|span| span.content.contains(text))
             .unwrap_or_else(|| panic!("no span with {text:?}"))
     }
@@ -406,7 +418,7 @@ mod tests {
         for width in [20, 40, 80] {
             let lines = render("```rust\nlet x = 1;\nfn long_function_name_that_wraps() {}\n```", width);
             for line in &lines {
-                assert_eq!(theme::line_width(line), width, "{:?}", plain(&lines));
+                assert_eq!(theme::line_width(&line.line), width, "{:?}", plain(&lines));
             }
         }
     }

@@ -1,3 +1,4 @@
+use crate::api::providers::gemini_model_id;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +26,15 @@ pub struct ToolCallRecord {
     pub signature: Option<String>,
 }
 
+const REPLAY_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayScope {
+    version: u8,
+    provider: String,
+    model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -33,6 +43,9 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallRecord>>,
+    /// Origin of opaque signatures, shared by the entire assistant turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_scope: Option<ReplayScope>,
     /// The original failure status of a tool result, including after reload.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
@@ -42,6 +55,36 @@ pub struct Message {
     /// How long the model reasoned, in seconds, when it was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_secs: Option<u64>,
+}
+
+impl Message {
+    pub fn replay_signature<'a>(
+        &self,
+        call: &'a ToolCallRecord,
+        provider: &str,
+        model: &str,
+    ) -> Option<&'a str> {
+        let signature = call.signature.as_deref()?;
+        let compatible = match &self.replay_scope {
+            Some(scope) => {
+                scope.version == REPLAY_VERSION
+                    && scope.provider == provider
+                    && if provider == "gemini" {
+                        gemini_model_id(&scope.model) == gemini_model_id(model)
+                    } else {
+                        scope.model == model
+                    }
+            }
+            // Older sessions carry no model ID. Claude stored an array of
+            // blocks, while Gemini stored a single opaque string.
+            None => match provider {
+                "anthropic" => signature.trim_start().starts_with('['),
+                "gemini" => !signature.trim_start().starts_with('['),
+                _ => false,
+            },
+        };
+        compatible.then_some(signature)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +230,7 @@ impl SessionManager {
             content: content.into(),
             tool_call_id: None,
             tool_calls: None,
+            replay_scope: None,
             is_error: false,
             reasoning: None,
             reasoning_secs: None,
@@ -212,6 +256,7 @@ impl SessionManager {
             content: content.into(),
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
+            replay_scope: None,
             is_error,
             reasoning: None,
             reasoning_secs: None,
@@ -228,7 +273,7 @@ impl SessionManager {
         reasoning: Option<String>,
         reasoning_secs: Option<u64>,
     ) -> Result<()> {
-        self.push_assistant(content, reasoning, reasoning_secs, None)
+        self.push_assistant(content, reasoning, reasoning_secs, None, None)
     }
 
     pub fn add_assistant_with_tools(
@@ -237,8 +282,18 @@ impl SessionManager {
         reasoning: Option<String>,
         reasoning_secs: Option<u64>,
         tool_calls: Vec<ToolCallRecord>,
+        provider: &str,
+        model: &str,
     ) -> Result<()> {
-        self.push_assistant(content, reasoning, reasoning_secs, Some(tool_calls))
+        let scope = tool_calls
+            .iter()
+            .any(|call| call.signature.is_some())
+            .then(|| ReplayScope {
+                version: REPLAY_VERSION,
+                provider: provider.into(),
+                model: model.into(),
+            });
+        self.push_assistant(content, reasoning, reasoning_secs, Some(tool_calls), scope)
     }
 
     fn push_assistant(
@@ -247,12 +302,14 @@ impl SessionManager {
         reasoning: Option<String>,
         reasoning_secs: Option<u64>,
         tool_calls: Option<Vec<ToolCallRecord>>,
+        replay_scope: Option<ReplayScope>,
     ) -> Result<()> {
         self.current_mut().messages.push(Message {
             role: "assistant".into(),
             content,
             tool_call_id: None,
             tool_calls,
+            replay_scope,
             is_error: false,
             reasoning,
             reasoning_secs,
@@ -310,6 +367,12 @@ impl SessionManager {
         manager
     }
 
+    pub fn reload_for_tests(self) -> Session {
+        let mut store: Store = serde_json::from_slice(&fs::read(&self.path).unwrap()).unwrap();
+        fs::remove_file(self.path).unwrap();
+        store.sessions.remove(store.current)
+    }
+
     /// Make every later save fail: a directory now sits at the history path.
     pub fn break_saves_for_tests(&self) {
         let _ = std::fs::remove_file(&self.path);
@@ -320,6 +383,72 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_signatures_are_scoped_to_the_original_provider_and_model() {
+        let mut manager = SessionManager::for_tests();
+        let record = ToolCallRecord {
+            id: "c1".into(),
+            name: "list_files".into(),
+            arguments: "{}".into(),
+            signature: Some("opaque".into()),
+        };
+        manager
+            .add_assistant_with_tools(String::new(), None, None, vec![record], "gemini", "m1")
+            .unwrap();
+        manager.add_tool_result("c1", "done", false).unwrap();
+        let history = manager.reload_for_tests();
+        let mut message = history.messages[0].clone();
+        let call = &message.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(
+            message.replay_signature(call, "gemini", "m1"),
+            Some("opaque")
+        );
+        assert_eq!(message.replay_signature(call, "other", "m1"), None);
+        assert_eq!(message.replay_signature(call, "gemini", "m2"), None);
+        message.replay_scope.as_mut().unwrap().model = "models/m1".into();
+        for model in ["m1", "publishers/google/models/m1"] {
+            assert_eq!(
+                message.replay_signature(call, "gemini", model),
+                Some("opaque")
+            );
+        }
+        assert_eq!(message.replay_signature(call, "gemini", "other/m1"), None);
+        message.replay_scope.as_mut().unwrap().provider = "other".into();
+        assert_eq!(message.replay_signature(call, "other", "m1"), None);
+        message.replay_scope.as_mut().unwrap().provider = "gemini".into();
+        message.replay_scope.as_mut().unwrap().version += 1;
+        assert_eq!(message.replay_signature(call, "gemini", "m1"), None);
+        assert_eq!(call.signature.as_deref(), Some("opaque"));
+        assert!(history.messages[1].replay_scope.is_none());
+    }
+
+    #[test]
+    fn unscoped_legacy_signatures_only_replay_on_their_original_protocol() {
+        for (signature, provider, other) in [
+            ("opaque", "gemini", "anthropic"),
+            (
+                r#"[{"type":"thinking","signature":"sig"}]"#,
+                "anthropic",
+                "gemini",
+            ),
+        ] {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "role":"assistant", "content":"", "tool_calls":[{
+                    "name":"list_files", "id":"c", "arguments":"{}", "signature":signature,
+                }],
+            }))
+            .unwrap();
+            assert!(message.replay_scope.is_none());
+            let call = &message.tool_calls.as_ref().unwrap()[0];
+            assert_eq!(
+                message.replay_signature(call, provider, "m"),
+                Some(signature)
+            );
+            assert_eq!(message.replay_signature(call, other, "m"), None);
+            assert_eq!(message.replay_signature(call, "custom", "m"), None);
+        }
+    }
 
     #[test]
     fn context_metadata_defaults_and_survives_saved_history_reload() {

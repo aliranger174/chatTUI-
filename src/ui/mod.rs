@@ -5,6 +5,7 @@
 pub mod composer;
 pub mod markdown;
 pub mod overlay;
+pub mod selection;
 pub mod status;
 pub mod theme;
 pub mod thinking;
@@ -28,7 +29,7 @@ fn strip_colors(buffer: &mut Buffer) {
     }
 }
 
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &App, selection: &mut selection::Selection) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -48,7 +49,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     let [transcript_area, bottom] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(bottom_h)]).areas(area);
 
-    transcript::render(frame, transcript_area, app);
+    if app.overlay.is_some() || app.awaiting_approval() {
+        selection.cancel();
+    }
+    selection.render(frame, transcript_area, || {
+        transcript::visible(transcript_area, app)
+    });
 
     let mut y = bottom.y;
     let row = |y: u16, height: u16| -> Rect {
@@ -88,8 +94,6 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(overlay) = app.overlay {
         overlay::render(frame, area, app, overlay);
     } else if let Some(call) = app.approval_request() {
-        // The agent is paused on a tool call. Overlays (`ctrl+t` to inspect
-        // the call) win while open; the prompt is back as soon as they close.
         overlay::approval(frame, area, call, app.approval_page());
     }
     if no_color() {
@@ -120,7 +124,7 @@ mod tests {
         let app = App::new(Config::default(), SessionManager::for_tests());
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| render(frame, &app))
+            .draw(|frame| render(frame, &app, &mut Default::default()))
             .expect("root render should succeed");
     }
 
@@ -137,7 +141,7 @@ mod tests {
 
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             for _ in 0..2 {
-                terminal.draw(|frame| render(frame, &app)).unwrap();
+                terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
                 let screen: String = terminal
                     .backend()
                     .buffer()
@@ -165,56 +169,65 @@ mod tests {
 
         // slash popup open
         app.composer = "/he".into();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
 
         // streaming state
         app.composer.clear();
         app.streaming = true;
         app.response = "streaming **response**".into();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
 
         // streaming reasoning and a finished, collapsed block
         app.response.clear();
         app.reasoning = "weighing the options".into();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
         app.streaming = false;
         app.reasoning.clear();
         app.cells.push(crate::app::Cell::Reasoning("because of X".into(), Some(4)));
         app.cells.push(crate::app::Cell::Assistant("Here is the answer.".into()));
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
         app.show_thinking = true;
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
         app.show_thinking = false;
 
         // overlays
         app.overlay = Some(crate::app::Overlay::Shortcuts);
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
+        let shortcuts: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(shortcuts.contains("ctrl+h") && shortcuts.contains("ctrl+g"));
+        assert!(!shortcuts.contains("ctrl+t"));
         app.open_history();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
 
         // code overlay
         app.cells.push(crate::app::Cell::Assistant(
             "```rust\nlet x = 1;\n```".into(),
         ));
         app.open_code();
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
 
         // models overlay (loading + loaded)
         app.overlay = Some(crate::app::Overlay::Models { selected: 0 });
         app.models.loading = true;
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
         app.models.loading = false;
         app.models.ids = vec!["AcmeAI/acme-model-1".into()];
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
         app.models.ids.clear();
 
         // providers overlay
         app.overlay = Some(crate::app::Overlay::Providers { selected: 0 });
-        terminal.draw(|frame| render(frame, &app)).unwrap();
+        terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
 
         // tiny terminal
         app.overlay = None;
         let mut tiny = Terminal::new(TestBackend::new(20, 6)).unwrap();
-        tiny.draw(|frame| render(frame, &app)).unwrap();
+        tiny.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();
     }
 }

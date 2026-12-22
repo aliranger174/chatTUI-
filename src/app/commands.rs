@@ -1,6 +1,7 @@
 //! Slash commands: the command list, the popup shown while a `/` prefix is
 //! being typed, and `Enter` dispatch (command vs. chat message).
 
+use crate::api::providers::{validate_effort, validate_model_id};
 use crate::api::types::ReasoningEffort;
 use crate::app::{App, Cell, Overlay};
 
@@ -40,7 +41,7 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/effort",
-        desc: "Show or set reasoning effort",
+        desc: "Set effort (auto/off/low/medium/high/xhigh/max)",
     },
     SlashCmd {
         name: "/provider",
@@ -174,6 +175,32 @@ impl App {
                 return;
             }
         }
+        if self.config.model.trim().is_empty() {
+            self.open_models();
+            return;
+        }
+        let model_check = self
+            .config
+            .find_provider(&self.config.provider)
+            .ok_or_else(|| "the selected provider is unavailable".to_string())
+            .and_then(|provider| {
+                let model = &self.config.model;
+                let effort = self.config.reasoning_effort;
+                validate_model_id(provider.kind, model, effort)
+                    .and_then(|()| validate_effort(provider.kind, model, effort))
+                    .map_err(|failure| match failure {
+                        crate::api::types::Failure::Fatal(message) => message,
+                        other => format!("model is unavailable: {other:?}"),
+                    })
+            });
+        if let Err(error) = model_check {
+            self.push_error(error);
+            return;
+        }
+        if let Err(error) = self.check_api_key() {
+            self.push_error(error.to_string());
+            return;
+        }
         self.composer.clear();
         self.cursor = 0;
         self.history_nav = None;
@@ -285,15 +312,7 @@ impl App {
                     // available (exact, unique prefix or unique suffix);
                     // anything else is set exactly as typed.
                     let model = self.lookup_model(&argument);
-                    self.config.model = model.clone();
-                    if !self.models.ids.is_empty() && !self.models.ids.contains(&model)
-                    {
-                        self.push_notice(format!(
-                            "model set to {model} — not in the API's model list"
-                        ));
-                    } else {
-                        self.push_notice(format!("model set to {model}"));
-                    }
+                    self.choose_model(&model);
                 }
             }
             "/effort" => {
@@ -307,9 +326,11 @@ impl App {
                     "low" => ReasoningEffort::Low,
                     "medium" => ReasoningEffort::Medium,
                     "high" => ReasoningEffort::High,
+                    "xhigh" => ReasoningEffort::XHigh,
+                    "max" => ReasoningEffort::Max,
                     other => {
                         self.push_error(format!(
-                            "unknown reasoning effort: '{other}' — use /effort auto, off, low, medium or high"
+                            "unknown reasoning effort: '{other}' — use /effort auto, off, low, medium, high, xhigh or max"
                         ));
                         return;
                     }
@@ -426,7 +447,6 @@ impl App {
         self.rebuild_cells();
         self.report_save(saved);
         self.scroll_from_bottom = 0;
-        self.pending_tool_calls.clear();
     }
 }
 
@@ -465,6 +485,65 @@ mod tests {
                 .map(|command| command.name)
                 .collect::<Vec<_>>(),
             vec!["/context"]
+        );
+    }
+
+    #[test]
+    fn missing_api_key_preserves_unsent_draft() {
+        for key in [None, Some("  ".into())] {
+            let mut app = test_app();
+            app.config.set_provider("openai").unwrap();
+            app.config.model = "fixture".into();
+            app.config.api_key = key;
+            app.set_composer_text("keep this draft".into());
+
+            app.submit();
+
+            assert_eq!(app.composer, "keep this draft");
+            assert_eq!(app.cursor, app.composer.len());
+            assert!(app.prompt_history.is_empty());
+            assert!(app.sessions.current().messages.is_empty());
+            assert!(!app.streaming);
+            assert!(
+                matches!(app.cells.last(), Some(Cell::Error(error)) if error.contains("OPENAI_API_KEY is not configured"))
+            );
+        }
+    }
+
+    #[test]
+    fn rewritten_model_id_preserves_unsent_draft() {
+        let mut app = test_app();
+        app.config.set_provider("openai").unwrap();
+        app.config.model = "custom-high".into();
+        app.config.api_key = Some("fake".into());
+        app.config.reasoning_effort = ReasoningEffort::Auto;
+        app.set_composer_text("keep this draft".into());
+
+        app.submit();
+
+        assert_eq!(app.composer, "keep this draft");
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(matches!(app.cells.last(), Some(Cell::Error(error)) if error.contains("model ID")));
+    }
+
+    #[test]
+    fn unsupported_effort_after_provider_switch_preserves_unsent_draft() {
+        let config = Config {
+            provider: "gemini".into(),
+            model: "gemini-2.5-pro".into(),
+            reasoning_effort: ReasoningEffort::Off,
+            ..Config::default()
+        };
+        let mut app = App::new(config, SessionManager::for_tests());
+        app.composer = "continue this task".into();
+
+        app.submit();
+
+        assert_eq!(app.composer, "continue this task");
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(!app.streaming);
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Error(error)) if error.contains("unsupported"))
         );
     }
 
@@ -602,6 +681,8 @@ mod tests {
             ("off", ReasoningEffort::Off),
             ("low", ReasoningEffort::Low),
             ("medium", ReasoningEffort::Medium),
+            ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
             ("high", ReasoningEffort::High),
         ] {
             app.composer = format!("/effort {argument}");
@@ -644,15 +725,19 @@ mod tests {
         assert_eq!(app.composer, "/nope");
     }
 
-    #[test]
-    fn a_message_starting_with_a_path_is_sent_not_treated_as_a_command() {
+    #[tokio::test]
+    async fn a_message_starting_with_a_path_is_sent_not_treated_as_a_command() {
         let mut app = test_app();
+        app.config.model = "test".into();
+        app.config.api_key = Some("fixture".into());
+        app.config.base_url = "http://127.0.0.1:9/v1".into();
         app.composer = "/usr/bin/foo is broken".into();
         app.submit();
         let messages = &app.sessions.current().messages;
         assert_eq!(messages[0].role, "user");
         assert_eq!(messages[0].content, "/usr/bin/foo is broken");
         assert!(app.composer.is_empty());
+        app.interrupt();
     }
 
     #[test]
@@ -704,6 +789,7 @@ mod tests {
         app.config
             .custom_providers
             .push(crate::config::CustomProvider {
+                protocol: Default::default(),
                 id: "acme".into(),
                 name: Some("Acme".into()),
                 base_url: "https://api.acme.example/v1".into(),

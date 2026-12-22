@@ -11,6 +11,8 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
@@ -21,6 +23,8 @@ impl ReasoningEffort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -62,13 +66,7 @@ impl ToolCall {
     }
 }
 
-/// Tool definition for CompletionRequest.
-#[derive(Debug, Clone)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
-}
+pub use crate::tools::ToolDefinition;
 
 /// Normalized counts for one completed provider request, including cached input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,42 +75,47 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
 }
 
-/// Events streamed back from a chat request. Errors end the stream; notices
-/// are informational rows (e.g. a retry announcement) that appear in the
-/// transcript while the stream keeps going.
+/// Only a confirmed provider finish may return calls for validation and execution.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CompletedTurn {
+    pub calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
+}
+
+/// Provisional updates. The task result determines completion.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
-    Usage(TokenUsage),
     /// A piece of assistant text.
     Delta(String),
     /// A piece of the model's reasoning: shown apart from the answer, saved
     /// in its own field, never sent back to the API.
     Reasoning(String),
-    /// A completed tool call.
-    ToolCall(ToolCall),
     /// Progress information, shown as a quiet transcript row.
     Notice(String),
-    /// A same-model retry starts after a backoff. The UI shows an animated
-    /// countdown while the client waits out `wait_ms`; the next `Delta`,
-    /// `ToolCall` or `Error` clears it.
+    /// A same-model retry starts after a backoff. The UI shows a countdown.
     Retry {
         attempt: u8,
         max: u8,
         wait_ms: u64,
         reason: String,
     },
-    /// The request failed for good.
-    Error(String),
 }
 
 /// Why a chat attempt failed, and what the orchestrator may do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     ContextLimit(String),
+    /// The provider ended generation at its output token limit.
+    OutputLimit,
+    /// Only call IDs and names survive a cut-off tool batch. Never retry the
+    /// original request or pass these entries to the tool executor.
+    TruncatedTools(Vec<(String, String)>),
     /// The same model may answer fine if asked again: network failures,
     /// connect problems, idle timeouts, HTTP 408/429/5xx, a busy model. The
     /// orchestrator retries the *same* model with backoff.
     Transient(String),
+    /// A transient response with a server-provided delay in seconds.
+    RetryAfter(String, u64),
     /// Retrying will not help: rejected credentials, a rejected request or
     /// unknown model, protocol errors, a stream that broke after output
     /// started. The request ends with this error.
@@ -125,6 +128,12 @@ pub const MAX_RESPONSE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOOL_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Full-file writes share the batch budget. Other tools have a smaller
+/// per-call allowance. Apply the same policy to streaming and history.
+pub fn tool_arguments_fit(name: &str, bytes: usize) -> bool {
+    bytes <= MAX_REQUEST_BYTES && (name == "write_file" || bytes <= MAX_TOOL_ARGUMENT_BYTES)
+}
 
 /// How many attempts a single message gets on [`Failure::Transient`] errors
 /// (network, timeouts, throttling) before the error is reported.
@@ -227,6 +236,10 @@ impl CompletionRequest {
         self
     }
 
+    pub fn offers_write_file(&self) -> bool {
+        self.tools.iter().any(|tool| tool.name == "write_file")
+    }
+
     pub fn with_reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
         self.reasoning_effort = reasoning_effort;
         self
@@ -268,6 +281,8 @@ mod tests {
             ("\"low\"", ReasoningEffort::Low, "low"),
             ("\"medium\"", ReasoningEffort::Medium, "medium"),
             ("\"high\"", ReasoningEffort::High, "high"),
+            ("\"xhigh\"", ReasoningEffort::XHigh, "xhigh"),
+            ("\"max\"", ReasoningEffort::Max, "max"),
         ] {
             assert_eq!(serde_json::from_str::<ReasoningEffort>(json).unwrap(), effort);
             assert_eq!(effort.as_str(), label);

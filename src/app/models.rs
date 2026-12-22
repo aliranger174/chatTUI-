@@ -1,7 +1,4 @@
-//! The `/model` picker: the model catalog (background-fetched list from the
-//! API), argument resolution for `/model <arg>`, and availability-based
-//! default-model resolution for custom providers (their config entry may
-//! omit `model`).
+//! The /model picker and explicit model selection.
 
 use crate::app::{App, Overlay};
 use std::time::{Duration, Instant};
@@ -20,6 +17,14 @@ pub struct ModelCatalog {
 }
 
 impl App {
+    pub fn model_label(&self) -> &str {
+        if self.config.model.trim().is_empty() {
+            "/model to choose"
+        } else {
+            &self.config.model
+        }
+    }
+
     /// Index of the active model in the catalog, or `0` when unknown.
     fn current_model_index(&self) -> usize {
         self.models
@@ -68,13 +73,12 @@ impl App {
     /// `/model` with no argument: open the picker backed by the API's model
     /// list and fetch it in the background if there is no fresh copy.
     pub fn open_models(&mut self) {
-        if self
-            .config
-            .api_key
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
+        if self.config.requires_api_key()
+            && self
+                .config
+                .api_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
         {
             let env_key = self
                 .config
@@ -103,7 +107,7 @@ impl App {
         {
             return;
         }
-        self.request_models(false);
+        self.request_models();
     }
 
     /// Force a re-fetch (`r` inside the picker).
@@ -111,11 +115,11 @@ impl App {
         if self.models_rx.is_some() {
             return;
         }
-        self.request_models(false);
+        self.request_models();
     }
 
-    fn request_models(&mut self, auto: bool) {
-        if self.config.api_key.is_none() {
+    fn request_models(&mut self) {
+        if self.config.requires_api_key() && self.config.api_key.is_none() {
             self.models.loading = false;
             self.models.error = Some("no API key configured".into());
             return;
@@ -126,47 +130,8 @@ impl App {
             let _ = tx.send(client.list_models().await).await;
         });
         self.models_rx = Some(rx);
-        self.models_fetch_auto = auto;
         self.models.loading = true;
         self.models.error = None;
-    }
-
-    /// Background fetch that resolves an availability-based default model:
-    /// a custom provider whose config entry omits `model` gets its active
-    /// model resolved against the endpoint's live list (a free model first,
-    /// e.g. `free/…` on gateways that publish a free namespace). When it
-    /// finishes, the active model is set to the best available match, unless
-    /// the user has picked one themselves. Failures stay quiet: the
-    /// configured or built-in model stays in place.
-    pub(crate) fn request_available_default(&mut self) {
-        // Custom providers are the availability-based ones; the built-ins
-        // (OpenAI, Anthropic, Gemini) keep their static default models.
-        let Some(provider) = self.config.find_provider(&self.config.provider) else {
-            return;
-        };
-        if !provider.availability_based_model() {
-            return;
-        }
-        if self
-            .config
-            .api_key
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-        {
-            return;
-        }
-        // Don't override an explicit user choice: a model set through
-        // `{ID}_MODEL`, the config entry's `model`, or `/model` is
-        // non-empty here.
-        if !self.config.model.is_empty() {
-            return;
-        }
-        if self.models_rx.is_some() || self.models.loading {
-            return;
-        }
-        self.request_models(true);
     }
 
     /// Drain the background model-list fetch, if one finished.
@@ -177,36 +142,18 @@ impl App {
         let mut rx = self.models_rx.take().expect("checked above");
         match rx.try_recv() {
             Ok(Ok(ids)) => {
-                let auto = self.models_fetch_auto;
                 self.models.ids = ids;
                 self.models.loading = false;
                 self.models.error = None;
                 self.models.fetched_at = Some(Instant::now());
-                self.models_fetch_auto = false;
-                if auto {
-                    // Background availability check: point the active
-                    // model at the best model the endpoint actually
-                    // offers. The fetched list doubles as the `/model`
-                    // picker's cache.
-                    self.apply_available_default();
-                }
                 // The fetch sends exactly one message and then closes the
                 // channel: drop the receiver with it, so a later poll
                 // can't mistake that close for a failed fetch.
                 self.retarget_models_overlay();
             }
             Ok(Err(error)) => {
-                let auto = self.models_fetch_auto;
-                self.models_fetch_auto = false;
                 self.models.loading = false;
-                if auto {
-                    // A background default-model check failed quietly:
-                    // keep the built-in default instead of surfacing an
-                    // error.
-                    self.models.error = None;
-                } else {
-                    self.models.error = Some(error.to_string());
-                }
+                self.models.error = Some(error.to_string());
             }
             Err(TryRecvError::Empty) => {
                 // Still in flight; poll again next frame.
@@ -216,12 +163,8 @@ impl App {
                 // Only reachable when the task ended without sending a
                 // result at all (it always sends one), so this is a real
                 // failure and not the normal end of a completed fetch.
-                let auto = self.models_fetch_auto;
-                self.models_fetch_auto = false;
                 self.models.loading = false;
-                if !auto {
-                    self.models.error = Some("model list fetch ended unexpectedly".into());
-                }
+                self.models.error = Some("model list fetch ended unexpectedly".into());
             }
         }
     }
@@ -237,37 +180,17 @@ impl App {
         }
     }
 
-    /// After a background fetch, set the active model to the best model the
-    /// endpoint currently offers: a free model first (`free/…`), then the
-    /// provider's configured default if one is set and still listed, and
-    /// failing that the first model in the list. Does nothing if the user has
-    /// picked a model themselves in the meantime.
-    fn apply_available_default(&mut self) {
-        let Some(provider) = self.config.find_provider(&self.config.provider) else {
-            return;
-        };
-        if !provider.availability_based_model() {
-            return;
-        }
-        // Respect an explicit choice made while the fetch was in flight.
-        if !self.config.model.is_empty() {
-            return;
-        }
-        let Some(picked) = pick_available_default(&self.models.ids, &provider.default_model) else {
-            return;
-        };
-        self.config.model = picked.clone();
-        let was_free = picked.to_ascii_lowercase().starts_with("free/");
-        if was_free {
+    pub(super) fn choose_model(&mut self, model: &str) {
+        if let Err(error) = self.config.select_model(model) {
+            self.push_error(format!(
+                "using {model} for this session, unable to save the choice — {error:#}"
+            ));
+        } else if !self.models.ids.is_empty() && !self.models.ids.iter().any(|id| id == model) {
             self.push_notice(format!(
-                "{} default set to available free model: {picked}",
-                provider.name
+                "model set to {model} — not in the API's model list"
             ));
         } else {
-            self.push_notice(format!(
-                "{} default set to available model: {picked}",
-                provider.name
-            ));
+            self.push_notice(format!("model set to {model}"));
         }
     }
 
@@ -291,33 +214,10 @@ impl App {
             return;
         };
         if id != self.config.model {
-            self.config.model = id.clone();
-            self.push_notice(format!("model set to {id}"));
+            self.choose_model(&id);
         }
         self.overlay = None;
     }
-}
-
-/// Choose the default model for an availability-based provider from its live
-/// model list: a free model (the `free/` namespace, e.g.
-/// a `free/` model) wins; otherwise the built-in default if it
-/// is still offered; otherwise the first model in the list. The list arrives
-/// sorted case-insensitively (see `crate::api::client::ApiClient::list_models`), so both the
-/// free pick and the fallback are deterministic.
-fn pick_available_default(ids: &[String], builtin_default: &str) -> Option<String> {
-    if let Some(free) = ids
-        .iter()
-        .find(|id| id.trim().to_ascii_lowercase().starts_with("free/"))
-    {
-        return Some(free.clone());
-    }
-    if let Some(current) = ids
-        .iter()
-        .find(|id| id.eq_ignore_ascii_case(builtin_default))
-    {
-        return Some(current.clone());
-    }
-    ids.first().cloned()
 }
 
 #[cfg(test)]
@@ -328,6 +228,58 @@ mod tests {
 
     fn test_app() -> App {
         App::new(Config::default(), SessionManager::for_tests())
+    }
+
+    #[test]
+    fn no_model_keeps_the_draft_until_the_user_selects_one() {
+        let config: Config = serde_json::from_str(
+            r#"{
+            "provider":"local",
+            "custom_providers":[{"id":"local","base_url":"http://127.0.0.1:9","protocol":"ollama"}]
+        }"#,
+        )
+        .unwrap();
+        let mut app = App::new(config, SessionManager::for_tests());
+        assert!(app.models_rx.is_none());
+        assert!(app.model_label().contains("/model"));
+        app.set_composer_text("keep my message".into());
+        app.models.ids = vec!["a/1".into(), "free/b".into()];
+        app.models.fetched_at = Some(std::time::Instant::now());
+        app.submit();
+        assert!(app.config.model.is_empty());
+        assert_eq!(app.composer, "keep my message");
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(matches!(app.overlay, Some(Overlay::Models { selected: 0 })));
+        app.move_model_selection(1);
+        app.apply_selected_model();
+        assert_eq!(app.config.model, "free/b");
+        assert_eq!(app.model_label(), "free/b");
+        assert_eq!(app.composer, "keep my message");
+        assert!(!app.streaming);
+    }
+
+    #[test]
+    fn manual_entry_works_when_both_model_listing_and_saving_fail() {
+        let config: Config = serde_json::from_str(
+            r#"{
+            "provider":"fixture_model",
+            "custom_providers":[{"id":"fixture_model","base_url":"http://127.0.0.1:9/v1"}]
+        }"#,
+        )
+        .unwrap();
+        let mut app = App::new(config, SessionManager::for_tests());
+        let path = std::env::temp_dir().join(format!("chat-tui-model-{}.json", std::process::id()));
+        std::fs::write(&path, "{broken").unwrap();
+        app.config.config_path = Some(path.clone());
+        app.models.error = Some("HTTP 404".into());
+        app.set_composer_text("/model my-choice".into());
+        app.submit();
+        assert_eq!(app.config.model, "my-choice");
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Error(text)) if text.contains("unable to save"))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! the answer starts. The reasoning itself
 //! arrives separately from the answer (see `StreamEvent::Reasoning`).
 
-use crate::ui::theme;
+use crate::ui::{selection::Row, theme};
 use ratatui::prelude::*;
 
 /// Sweep a bright highlight along `text`, one character per tick.
@@ -39,15 +39,15 @@ pub fn glyph(tick_ms: u64) -> &'static str {
 /// * `expanded`  – the user asked to keep finished reasoning visible (`ctrl+r`).
 /// * `secs`      – how long the finished reasoning took, when it was measured.
 /// * `tick_ms`   – animation clock (elapsed stream time).
-pub fn render_segment(
+pub(super) fn render_segment(
     text: &str,
     width: usize,
     open: bool,
     expanded: bool,
     secs: Option<u64>,
     tick_ms: u64,
-) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+) -> Vec<Row> {
+    let mut lines: Vec<Row> = Vec::new();
     let bar = Span::styled("┃ ", Style::new().fg(theme::DIM));
 
     if open {
@@ -60,17 +60,20 @@ pub fn render_segment(
             format!("  {}", theme::fmt_elapsed(tick_ms / 1000)),
             theme::dim(),
         ));
-        lines.push(Line::from(header));
+        lines.push(Line::from(header).into());
     } else {
         let arrow = if expanded { "▾" } else { "▸" };
-        lines.push(Line::from(vec![
-            Span::styled("✻ ", Style::new().fg(theme::ACCENT)),
-            Span::styled(
-                format!("Thought{}", summary(secs)),
-                Style::new().fg(theme::DIM).italic(),
-            ),
-            Span::styled(format!("  {arrow} ctrl+r"), theme::dim()),
-        ]));
+        lines.push(
+            Line::from(vec![
+                Span::styled("✻ ", Style::new().fg(theme::ACCENT)),
+                Span::styled(
+                    format!("Thought{}", summary(secs)),
+                    Style::new().fg(theme::DIM).italic(),
+                ),
+                Span::styled(format!("  {arrow} ctrl+r"), theme::dim()),
+            ])
+            .into(),
+        );
     }
 
     if !open && !expanded {
@@ -90,11 +93,14 @@ pub fn render_segment(
         if raw.trim().is_empty() {
             continue;
         }
-        lines.extend(theme::wrap_styled(
-            vec![Span::styled(theme::clamp_text(raw, 2000), style)],
-            width.saturating_sub(2).max(8),
-            bar.clone(),
-            bar.clone(),
+        lines.extend(Row::wrapped(
+            theme::wrap_styled(
+                vec![Span::styled(theme::clamp_text(raw, 2000), style)],
+                width.saturating_sub(2).max(8),
+                bar.clone(),
+                bar.clone(),
+            ),
+            false,
         ));
     }
     lines

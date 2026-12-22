@@ -6,7 +6,10 @@
 //! and parses deltas back out. It never switches to another model.
 
 use crate::api::providers::ChatBackend;
-use crate::api::types::{CompletionRequest, Failure, Message, StreamEvent, MAX_RETRIES_PER_MODEL};
+use crate::api::types::{
+    tool_arguments_fit, CompletedTurn, CompletionRequest, Failure, Message, StreamEvent,
+    MAX_REQUEST_BYTES, MAX_RETRIES_PER_MODEL, MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN,
+};
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +32,7 @@ impl ApiClient {
         }
     }
 
-    /// The model ids the endpoint currently offers (`GET /models`),
+    /// The model ids the endpoint currently offers,
     /// sorted case-insensitively.
     pub async fn list_models(&self) -> Result<Vec<String>> {
         self.backend.list_models().await
@@ -48,36 +51,42 @@ impl ApiClient {
             let producer = backend.stream_completion(&request, tx);
             let consumer = async move {
                 let mut text = String::new();
-                let mut usage = None;
+
                 while let Some(event) = rx.recv().await {
-                    match event {
-                        StreamEvent::Delta(delta) => {
-                            anyhow::ensure!(
-                                text.len().saturating_add(delta.len()) <= 32 * 1024,
-                                "summary exceeded its output limit"
-                            );
-                            text.push_str(&delta);
-                        }
-                        StreamEvent::Usage(next) => usage = Some(next),
-                        StreamEvent::ToolCall(_) | StreamEvent::Error(_) => {
-                            anyhow::bail!("summary did not complete safely")
-                        }
-                        _ => {}
+                    if let StreamEvent::Delta(delta) = event {
+                        anyhow::ensure!(
+                            text.len().saturating_add(delta.len()) <= 32 * 1024,
+                            "summary exceeded its output limit"
+                        );
+                        text.push_str(&delta);
                     }
                 }
-                Ok::<_, anyhow::Error>((text, usage))
+                Ok::<_, anyhow::Error>(text)
             };
             let (result, output) = tokio::join!(producer, consumer);
-            result.map_err(|_| {
-                anyhow!("summary request failed; existing summary and history retained")
+            let text = output?;
+            let turn = result.map_err(|failure| {
+                // Never print a provider's error body, which can echo private history.
+                let cause = match failure {
+                    Failure::ContextLimit(_) => "summary input exceeds the model context limit",
+                    Failure::Transient(_) | Failure::RetryAfter(..) => {
+                        "temporary provider or connection failure"
+                    }
+                    Failure::TruncatedTools(_) => "unexpected tool request",
+                    Failure::OutputLimit => "summary reached the model's output length limit",
+                    Failure::Fatal(_) => {
+                        "provider rejected the request or returned an invalid response"
+                    }
+                };
+                anyhow!("summary request failed ({cause}) — existing summary and history retained")
             })?;
-            let (text, usage) = output?;
+            anyhow::ensure!(turn.calls.is_empty(), "summary requested a tool");
             let text = crate::api::types::split_inline_reasoning(&text).1.trim().to_string();
             anyhow::ensure!(
                 !text.trim().is_empty(),
                 "summary returned no reference notes"
             );
-            Ok::<_, anyhow::Error>((text, usage))
+            Ok::<_, anyhow::Error>((text, turn.usage))
         };
         let started = std::time::Instant::now();
         let (text, usage) = tokio::time::timeout(Duration::from_secs(120), run)
@@ -97,25 +106,50 @@ impl ApiClient {
         &self,
         request: CompletionRequest,
         tx: Sender<StreamEvent>,
-    ) -> Result<()> {
+    ) -> Result<CompletedTurn> {
         let model = &request.model;
         let mut attempt = 1;
         loop {
-            // The backend returns Fatal once any text was emitted (see the
-            // `ChatBackend` contract), so a retry never splices answers.
-            match self.backend.stream_completion(&request, tx.clone()).await {
-                Ok(()) => return Ok(()),
+            // Only failures before visible output can retry this request.
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => return Err(anyhow!("request cancelled")),
+                result = self.backend.stream_completion(&request, tx.clone()) => result,
+            };
+            let delay = match &result {
+                Err(Failure::RetryAfter(_, seconds)) => Duration::from_secs((*seconds).min(8)),
+                _ => Duration::ZERO,
+            };
+            match result {
+                Ok(turn) => {
+                    validate_batch(&request, &turn)?;
+                    return Ok(turn);
+                }
                 Err(Failure::ContextLimit(_)) => {
                     return Err(crate::api::error::ContextLimitError.into())
                 }
+                Err(Failure::OutputLimit) => {
+                    return Err(anyhow!(
+                        "incomplete provider response (output token limit reached)"
+                    ))
+                }
+                Err(Failure::TruncatedTools(calls)) => {
+                    anyhow::ensure!(
+                        calls.iter().all(|(_, name)| request.tools.iter().any(|t| &t.name == name)),
+                        "the response requested a tool that was not offered"
+                    );
+                    return Err(crate::api::error::TruncatedTools(calls).into());
+                }
                 Err(Failure::Fatal(why)) => return Err(anyhow!(why)),
-                Err(Failure::Transient(why)) if attempt == MAX_RETRIES_PER_MODEL => {
+                Err(Failure::Transient(why) | Failure::RetryAfter(why, _))
+                    if attempt == MAX_RETRIES_PER_MODEL =>
+                {
                     return Err(anyhow!(
                         "{model} failed {MAX_RETRIES_PER_MODEL} times — last error: {why}"
                     ));
                 }
-                Err(Failure::Transient(why)) => {
-                    let wait = backoff(attempt);
+                Err(Failure::Transient(why) | Failure::RetryAfter(why, _)) => {
+                    let wait = backoff(attempt).max(delay);
                     let _ = tx
                         .send(StreamEvent::Retry {
                             attempt: attempt as u8,
@@ -130,12 +164,68 @@ impl ApiClient {
                             wait.as_secs()
                         )))
                         .await;
-                    tokio::time::sleep(wait).await;
+                    tokio::select! {
+                        _ = tx.closed() => return Err(anyhow!("request cancelled")),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                     attempt += 1;
                 }
             }
         }
     }
+}
+
+/// Validate the whole batch against the exact tools offered on this attempt.
+/// The local registry only declares object arguments with strings and unsigned integers.
+fn validate_batch(request: &CompletionRequest, turn: &CompletedTurn) -> Result<()> {
+    use anyhow::ensure;
+    use serde_json::Value;
+    ensure!(
+        turn.calls.len() <= MAX_TOOL_CALLS_PER_TURN,
+        "too many tool calls"
+    );
+    let mut total = 0;
+    for (index, call) in turn.calls.iter().enumerate() {
+        let signed = call.signature.as_ref().map_or(0, String::len);
+        ensure!(
+            !call.id.trim().is_empty()
+                && call.id.len() <= 256
+                && call.name.len() <= 256
+                && tool_arguments_fit(&call.name, call.arguments.len())
+                && signed <= MAX_TOOL_ARGUMENT_BYTES
+                && !turn.calls[..index].iter().any(|prior| prior.id == call.id),
+            "invalid, duplicate or oversized tool call — none were executed"
+        );
+        total += call.id.len() + call.name.len() + call.arguments.len() + signed;
+        ensure!(
+            total <= MAX_REQUEST_BYTES,
+            "tool batch exceeded the size limit"
+        );
+        let tool = request
+            .tools
+            .iter()
+            .find(|t| t.name == call.name)
+            .ok_or_else(|| anyhow!("the response requested a tool that was not offered"))?;
+        let args: serde_json::Map<String, Value> = serde_json::from_str(&call.arguments)
+            .map_err(|_| anyhow!("tool arguments must be a complete JSON object"))?;
+        if let Some(required) = tool.parameters["required"].as_array() {
+            for field in required.iter().filter_map(Value::as_str) {
+                ensure!(args.contains_key(field), "missing tool argument '{field}'");
+            }
+        }
+        for (name, value) in &args {
+            let valid = match tool.parameters["properties"][name]["type"].as_str() {
+                Some("string") => value.is_string(),
+                Some("integer") => value.is_u64(),
+                _ => false,
+            };
+            ensure!(valid, "unknown or invalid argument for tool {}", tool.name);
+        }
+        if matches!(call.name.as_str(), "fetch_url" | "web_search") {
+            crate::tools::web::WebRequest::parse(&call.name, &call.arguments)?;
+        }
+    }
+    Ok(())
 }
 
 /// Exponential backoff with a pinch of clock-derived jitter: ~1s, ~2s, ~4s,
@@ -181,12 +271,12 @@ mod tests {
     /// Replies with a fixed script and records every attempt. Asking it for
     /// the model list is a bug: the client never looks for another model.
     struct ScriptedBackend {
-        replies: Mutex<Vec<Result<(), Failure>>>,
+        replies: Mutex<Vec<Result<CompletedTurn, Failure>>>,
         attempts: Attempts,
     }
 
     impl ScriptedBackend {
-        fn client(replies: Vec<Result<(), Failure>>) -> (ApiClient, Attempts) {
+        fn client(replies: Vec<Result<CompletedTurn, Failure>>) -> (ApiClient, Attempts) {
             let attempts = Arc::new(Mutex::new(Vec::new()));
             let backend = Self {
                 replies: Mutex::new(replies),
@@ -205,7 +295,7 @@ mod tests {
             &self,
             request: &CompletionRequest,
             _tx: Sender<StreamEvent>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<CompletedTurn, Failure>> + Send + '_>> {
             self.attempts
                 .lock()
                 .unwrap()
@@ -213,6 +303,64 @@ mod tests {
             let reply = self.replies.lock().unwrap().remove(0);
             Box::pin(async move { reply })
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_last_call_rejects_entire_batch_before_delivery() {
+        use crate::api::types::{ToolCall, ToolDefinition};
+        let request = CompletionRequest::new(vec![], "fixture".into(), None).with_tools(vec![
+            ToolDefinition {
+                name: "read_file".into(),
+                description: String::new(),
+                parameters: serde_json::json!({"type":"object", "required":["path"],
+                    "properties":{"path":{"type":"string"}}}),
+            },
+        ]);
+        let first = ToolCall::new("1", "read_file", r#"{"path":"ok"}"#);
+        for bad in [
+            first.clone(),
+            ToolCall::new("2", "other", "{}"),
+            ToolCall::new("2", "read_file", "[]"),
+            ToolCall::new("2", "read_file", "{"),
+            ToolCall::new("2", "read_file", r#"{"path":1}"#),
+            ToolCall::new("2", "read_file", "{}"),
+        ] {
+            let (client, attempts) = ScriptedBackend::client(vec![Ok(CompletedTurn {
+                calls: vec![first.clone(), bad],
+                usage: None,
+            })]);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            assert!(client.stream_request(request.clone(), tx).await.is_err());
+            assert!(rx.recv().await.is_none());
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_writes_can_use_the_larger_shared_batch_allowance() {
+        use crate::api::types::ToolCall;
+        let request = CompletionRequest::new(vec![], "fixture".into(), None)
+            .with_tools(crate::tools::all_tools());
+        let write = |id: &str| {
+            let args = serde_json::json!({"path":id, "content":"x".repeat(MAX_REQUEST_BYTES / 2)});
+            ToolCall::new(id, "write_file", args.to_string())
+        };
+        let mut turn = CompletedTurn {
+            calls: vec![write("a")],
+            usage: None,
+        };
+        validate_batch(&request, &turn).unwrap();
+        turn.calls.push(write("b"));
+        assert!(validate_batch(&request, &turn).is_err());
+        let read = ToolCall::new("b", "read_file", r#"{"path":"b"}"#);
+        turn.calls[1] = read
+            .clone()
+            .with_signature("s".repeat(MAX_TOOL_ARGUMENT_BYTES + 1));
+        assert!(validate_batch(&request, &turn).is_err());
+        turn.calls[1] = read;
+        turn.calls[1].arguments =
+            serde_json::json!({"path":"b".repeat(MAX_TOOL_ARGUMENT_BYTES)}).to_string();
+        assert!(validate_batch(&request, &turn).is_err());
     }
 
     #[tokio::test]
@@ -233,7 +381,7 @@ mod tests {
     async fn a_transient_failure_retries_the_same_model_with_the_same_effort() {
         let (client, attempts) = ScriptedBackend::client(vec![
             Err(Failure::Transient("HTTP 503".into())),
-            Ok(()),
+            Ok(CompletedTurn::default()),
         ]);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         client

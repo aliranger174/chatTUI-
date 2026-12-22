@@ -137,56 +137,6 @@ pub fn all_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Convert our internal ToolDefinition to OpenAI-compatible function tool format.
-pub fn to_openai_tools(tools: &[ToolDefinition]) -> Value {
-    let arr: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters
-                }
-            })
-        })
-        .collect();
-    Value::Array(arr)
-}
-
-/// Convert to Anthropic tools format.
-pub fn to_anthropic_tools(tools: &[ToolDefinition]) -> Value {
-    let arr: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.parameters
-            })
-        })
-        .collect();
-    Value::Array(arr)
-}
-
-/// Convert to Gemini functionDeclarations format.
-pub fn to_gemini_tools(tools: &[ToolDefinition]) -> Value {
-    let decls: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters
-            })
-        })
-        .collect();
-    json!([{
-        "functionDeclarations": decls
-    }])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,32 +209,5 @@ mod tests {
                 "{name} must document the sensitive-file policy"
             );
         }
-    }
-
-    #[test]
-    fn web_schemas_reach_each_provider_in_its_native_format() {
-        let tools = all_tools();
-        let openai = to_openai_tools(&tools);
-        let anthropic = to_anthropic_tools(&tools);
-        let gemini = to_gemini_tools(&tools);
-        for (name, key) in [("web_search", "query"), ("fetch_url", "url")] {
-            let i = tools.iter().position(|tool| tool.name == name).unwrap();
-            for (declaration, schema) in [
-                (&openai[i]["function"], "parameters"),
-                (&anthropic[i], "input_schema"),
-                (&gemini[0]["functionDeclarations"][i], "parameters"),
-            ] {
-                assert_eq!(declaration["name"], name);
-                assert_eq!(declaration[schema]["required"], json!([key]));
-            }
-        }
-    }
-
-    #[test]
-    fn openai_conversion() {
-        let tools = all_tools();
-        let v = to_openai_tools(&tools);
-        assert!(v.is_array());
-        assert_eq!(v.as_array().unwrap()[0]["type"], "function");
     }
 }

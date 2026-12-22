@@ -3,16 +3,14 @@ use crate::api::providers::{HttpTimeouts, ProviderKind};
 use crate::api::types::ReasoningEffort;
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use std::{env, fs, path::PathBuf};
 
 /// A chat provider: an id/name, the wire protocol it speaks, its endpoint,
 /// default model, and the environment variable that may hold its API key.
 ///
-/// There are two kinds: the three built-ins (`openai`, `anthropic`, `gemini`)
-/// and user-defined custom gateways declared under `custom_providers` in
-/// `config.json` (Ollama, Groq, OpenRouter, and anything else that speaks
-/// the OpenAI-compatible protocol).
+/// Custom entries can target OpenAI-compatible endpoints or native Ollama.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provider {
     pub id: String,
@@ -21,36 +19,31 @@ pub struct Provider {
     pub base_url: String,
     pub default_model: String,
     pub env_key: String,
-    /// Custom providers come from `config.json`; their default model is
-    /// availability-based (resolved against the endpoint's live model list).
     pub is_custom: bool,
 }
 
 impl Provider {
-    fn builtin(
-        id: &str,
-        name: &str,
-        kind: ProviderKind,
-        base_url: &str,
-        default_model: &str,
-        env_key: &str,
-    ) -> Self {
+    fn builtin(id: &str, name: &str, kind: ProviderKind, base_url: &str, env_key: &str) -> Self {
         Self {
             id: id.to_string(),
             name: name.to_string(),
             kind,
             base_url: base_url.to_string(),
-            default_model: default_model.to_string(),
+            default_model: String::new(),
             env_key: env_key.to_string(),
             is_custom: false,
         }
     }
 
-    /// The default model is resolved from the endpoint's live model list
-    /// rather than a pinned id. True for custom providers whose config entry
-    /// omits `model`.
-    pub fn availability_based_model(&self) -> bool {
-        self.is_custom
+    fn with_environment(mut self) -> Self {
+        let prefix = self.id.to_uppercase();
+        if let Ok(url) = env::var(format!("{prefix}_BASE_URL")) {
+            self.base_url = url;
+        }
+        if let Ok(model) = env::var(format!("{prefix}_MODEL")) {
+            self.default_model = model;
+        }
+        self
     }
 }
 
@@ -62,7 +55,6 @@ pub fn builtin_providers() -> Vec<Provider> {
             "OpenAI",
             ProviderKind::OpenAICompatible,
             "https://api.openai.com/v1",
-            "gpt-4o-mini",
             "OPENAI_API_KEY",
         ),
         Provider::builtin(
@@ -70,7 +62,6 @@ pub fn builtin_providers() -> Vec<Provider> {
             "Anthropic",
             ProviderKind::Anthropic,
             "https://api.anthropic.com/v1",
-            "claude-sonnet-4-5",
             "ANTHROPIC_API_KEY",
         ),
         Provider::builtin(
@@ -78,14 +69,20 @@ pub fn builtin_providers() -> Vec<Provider> {
             "Google Gemini",
             ProviderKind::Gemini,
             "https://generativelanguage.googleapis.com/v1beta",
-            "gemini-2.5-flash",
             "GEMINI_API_KEY",
         ),
     ]
 }
 
-/// A user-defined OpenAI-compatible provider, declared under
-/// `custom_providers` in `config.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum CustomProtocol {
+    #[default]
+    #[serde(rename = "openai-compatible")]
+    OpenAICompatible,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CustomProvider {
     /// Unique id used with `/provider <id>` and the `provider` field. Ids
@@ -94,13 +91,13 @@ pub struct CustomProvider {
     /// Display name; defaults to the id.
     #[serde(default)]
     pub name: Option<String>,
-    /// OpenAI-compatible base URL, e.g. `https://api.groq.com/openai/v1`.
+    #[serde(default)]
+    pub protocol: CustomProtocol,
     pub base_url: String,
     /// API key; `{ID}_API_KEY` in the environment is the fallback.
     #[serde(default)]
     pub api_key: Option<String>,
-    /// Default model. When omitted, chatTUI picks one from the endpoint's
-    /// live model list (a `free/` model first).
+    /// When omitted, the user chooses the model with /model.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -205,7 +202,12 @@ pub struct Config {
     pub anthropic_api_key: Option<String>,
     #[serde(default)]
     pub gemini_api_key: Option<String>,
-    /// User-defined OpenAI-compatible gateways (Ollama, Groq, OpenRouter, …).
+    /// Confirmed choices for profiles with no explicit model.
+    #[serde(default)]
+    pub(crate) remembered_models: BTreeMap<String, String>,
+    /// Top-level endpoint and model overrides belong to the startup provider.
+    #[serde(skip)]
+    pub(crate) initial_provider: Option<Provider>,
     #[serde(default)]
     pub custom_providers: Vec<CustomProvider>,
     /// The resolved API key of the active provider — runtime state set by
@@ -242,7 +244,7 @@ pub struct Config {
     /// Explicit global context-window override in tokens.
     #[serde(default)]
     pub context_window: Option<usize>,
-    /// The file loaded at startup.
+    /// The per-user file to update, even before its first save.
     #[serde(skip)]
     pub(crate) config_path: Option<PathBuf>,
 }
@@ -262,6 +264,8 @@ impl Default for Config {
             openai_api_key: None,
             anthropic_api_key: None,
             gemini_api_key: None,
+            remembered_models: BTreeMap::new(),
+            initial_provider: None,
             custom_providers: Vec::new(),
             api_key: None,
             base_url: String::new(),
@@ -294,14 +298,7 @@ impl Default for Config {
             .cloned()
             .unwrap_or_else(|| builtins[0].clone());
 
-        // A provider preset only pins defaults; explicit `{ID}_BASE_URL` /
-        // `{ID}_MODEL` environment variables override them per provider.
-        config.provider = provider.id.clone();
-        config.base_url = env::var(format!("{}_BASE_URL", provider.id.to_uppercase()))
-            .unwrap_or_else(|_| provider.base_url.clone());
-        config.model = env::var(format!("{}_MODEL", provider.id.to_uppercase()))
-            .unwrap_or_else(|_| provider.default_model.clone());
-        config.api_key = config.api_key_for_provider(&provider.id);
+        config.activate(provider.with_environment());
         config
     }
 }
@@ -315,23 +312,38 @@ impl Config {
             .clone()
             .or_else(user_config_path)
             .context("cannot save context_window: no home directory for ~/.chatTUI/config.json")?;
-        let mut value: serde_json::Value = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        value
-            .as_object_mut()
-            .context("config.json must contain an object")?
-            .insert("context_window".into(), window.into());
-        let mut data = serde_json::to_vec_pretty(&value)?;
-        data.push(b'\n');
-        crate::paths::write_atomically(&path, &data)
-            .with_context(|| format!("saving {}", path.display()))?;
+        update_config(&path, |settings| {
+            settings.insert("context_window".into(), window.into());
+            Ok(())
+        })?;
         self.context_window = Some(window);
         self.config_path = Some(path.clone());
         Ok(path)
+    }
+
+    /// Keep an explicit default intact. Otherwise remember the choice by ID.
+    pub fn select_model(&mut self, model: &str) -> Result<()> {
+        self.model = model.to_owned();
+        let Some(profile) = self.profile(&self.provider) else {
+            return Ok(());
+        };
+        if !profile.default_model.trim().is_empty() {
+            return Ok(());
+        }
+        self.remembered_models
+            .insert(profile.id.clone(), model.into());
+        if let Some(path) = &self.config_path {
+            update_config(path, |settings| {
+                settings
+                    .entry("remembered_models")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .context("remembered_models must be an object")?
+                    .insert(profile.id, model.into());
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Resolve the new setting first, keeping the legacy seconds field working.
@@ -361,7 +373,10 @@ impl Config {
                     .clone()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| id.clone()),
-                kind: ProviderKind::OpenAICompatible,
+                kind: match custom.protocol {
+                    CustomProtocol::OpenAICompatible => ProviderKind::OpenAICompatible,
+                    CustomProtocol::Ollama => ProviderKind::Ollama,
+                },
                 base_url: custom.base_url.trim().to_string(),
                 default_model: custom.model.clone().unwrap_or_default(),
                 env_key: format!("{}_API_KEY", id.to_uppercase()),
@@ -380,9 +395,12 @@ impl Config {
             return None;
         }
         let providers = self.providers();
+        if let Some(p) = providers.iter().find(|p| p.id == lower) {
+            return Some(p.clone());
+        }
         if let Some(p) = providers
             .iter()
-            .find(|p| p.id == lower || p.name.to_ascii_lowercase() == lower)
+            .find(|p| p.name.to_ascii_lowercase() == lower)
         {
             return Some(p.clone());
         }
@@ -400,13 +418,18 @@ impl Config {
         None
     }
 
-    /// Build an [`ApiClient`] for the active provider: its protocol backend,
-    /// bound to the configured API key and base URL.
-    pub fn api_client(&self) -> ApiClient {
-        let kind = self
-            .find_provider(&self.provider)
+    fn active_kind(&self) -> ProviderKind {
+        self.find_provider(&self.provider)
             .map(|p| p.kind)
-            .unwrap_or(ProviderKind::OpenAICompatible);
+            .unwrap_or(ProviderKind::OpenAICompatible)
+    }
+
+    pub fn requires_api_key(&self) -> bool {
+        self.active_kind() != ProviderKind::Ollama
+    }
+
+    pub fn api_client(&self) -> ApiClient {
+        let kind = self.active_kind();
         // Clamp away zero so a misconfiguration can never mean "no timeout".
         let timeouts = HttpTimeouts {
             connect: Duration::from_secs(self.connect_timeout_secs.max(1)),
@@ -459,16 +482,36 @@ impl Config {
             .filter(|s| !s.trim().is_empty())
     }
 
-    pub fn set_provider(&mut self, provider_id: &str) -> Result<(), String> {
-        let Some(provider) = self.find_provider(provider_id) else {
-            return Err(format!("unknown provider: '{provider_id}'"));
-        };
-        self.provider = provider.id.clone();
-        self.base_url = env::var(format!("{}_BASE_URL", provider.id.to_uppercase()))
-            .unwrap_or_else(|_| provider.base_url.clone());
-        self.model = env::var(format!("{}_MODEL", provider.id.to_uppercase()))
-            .unwrap_or_else(|_| provider.default_model.clone());
+    fn profile(&self, id: &str) -> Option<Provider> {
+        self.find_provider(id).map(|p| self.resolved_profile(p))
+    }
+
+    pub(crate) fn resolved_profile(&self, provider: Provider) -> Provider {
+        match &self.initial_provider {
+            Some(initial) if initial.id == provider.id => initial.clone(),
+            _ => provider.with_environment(),
+        }
+    }
+
+    fn activate(&mut self, provider: Provider) {
         self.api_key = self.api_key_for_provider(&provider.id);
+        self.model = if provider.default_model.trim().is_empty() {
+            self.remembered_models
+                .get(&provider.id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            provider.default_model
+        };
+        self.provider = provider.id;
+        self.base_url = provider.base_url;
+    }
+
+    pub fn set_provider(&mut self, provider_id: &str) -> Result<(), String> {
+        let provider = self
+            .profile(provider_id)
+            .ok_or_else(|| format!("unknown provider: '{provider_id}'"))?;
+        self.activate(provider);
         Ok(())
     }
 
@@ -523,27 +566,48 @@ impl Config {
             } else {
                 config.provider.clone()
             };
-            let provider = config
-                .find_provider(&provider_id)
-                .unwrap_or_else(|| builtin_providers()[0].clone());
-            config.provider = provider.id.clone();
-
-            if config.base_url.is_empty() {
-                config.base_url = env::var(format!("{}_BASE_URL", provider.id.to_uppercase()))
-                    .unwrap_or_else(|_| provider.base_url.clone());
+            let mut provider = config
+                .profile(&provider_id)
+                .with_context(|| format!("unknown or ambiguous provider: '{provider_id}'"))?;
+            if !config.base_url.trim().is_empty() {
+                provider.base_url = std::mem::take(&mut config.base_url);
             }
-
-            if config.model.is_empty() {
-                config.model = env::var(format!("{}_MODEL", provider.id.to_uppercase()))
-                    .unwrap_or_else(|_| provider.default_model.clone());
+            if !config.model.trim().is_empty() {
+                provider.default_model = std::mem::take(&mut config.model);
             }
-
-            config.api_key = config.api_key_for_provider(&config.provider);
+            config.initial_provider = Some(provider.clone());
+            config.activate(provider);
             config.config_path = Some(path);
             return Ok(config);
         }
-        Ok(Self::default())
+        Ok(Self {
+            config_path: Some(path),
+            ..Self::default()
+        })
     }
+}
+
+/// Read before writing so runtime credentials and unrelated settings stay untouched.
+fn update_config(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<()> {
+    let mut value: serde_json::Value = match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    change(
+        value
+            .as_object_mut()
+            .context("config.json must contain an object")?,
+    )?;
+    let mut data = serde_json::to_vec_pretty(&value)?;
+    data.push(b'\n');
+    crate::paths::write_atomically(path, &data)
+        .with_context(|| format!("saving {}", path.display()))
 }
 
 /// `~/.chatTUI/config.json`, or `None` without a home directory.
@@ -687,6 +751,110 @@ mod tests {
     }
 
     #[test]
+    fn only_native_ollama_allows_keyless_requests() {
+        let mut cfg: Config = serde_json::from_str(r#"{
+            "custom_providers":[{"id":"local","base_url":"http://localhost:11434","protocol":"ollama"}]
+        }"#).unwrap();
+        for provider in ["openai", "anthropic", "gemini"] {
+            cfg.set_provider(provider).unwrap();
+            assert!(cfg.requires_api_key());
+        }
+        cfg.set_provider("local").unwrap();
+        assert!(!cfg.requires_api_key());
+        assert_eq!(
+            cfg.find_provider("local").unwrap().kind,
+            ProviderKind::Ollama
+        );
+        assert!(serde_json::from_str::<CustomProvider>(
+            r#"{"id":"x","base_url":"http://localhost","protocol":"other"}"#
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn every_profile_uses_the_sdk_even_with_an_empty_legacy_allowlist() {
+        use crate::api::types::CompletionRequest;
+        let mut cfg: Config = serde_json::from_str(r#"{
+            "genai_providers": [],
+            "custom_providers":[{"id":"gateway","base_url":"http://localhost:8080/v1"}]
+        }"#).unwrap();
+        for id in ["openai", "anthropic", "gemini", "gateway"] {
+            cfg.set_provider(id).unwrap();
+            cfg.base_url = "http://127.0.0.1:0/v1".into();
+            cfg.api_key = Some("fixture".into());
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let req = CompletionRequest::new(vec![], "other::model".into(), None);
+            let error = cfg.api_client().stream_request(req, tx).await.unwrap_err();
+            assert!(
+                error.to_string().contains("literal model ID"),
+                "{id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_provider_id_precedes_another_providers_display_name() {
+        let config: Config = serde_json::from_str(
+            r#"{
+            "custom_providers":[
+                {"id":"gateway","name":"Local","base_url":"http://localhost:8080/v1"},
+                {"id":"local","protocol":"ollama","base_url":"http://localhost:11434"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let provider = config.find_provider("local").unwrap();
+        assert_eq!(provider.id, "local");
+        assert_eq!(provider.kind, ProviderKind::Ollama);
+    }
+
+    #[test]
+    fn compatible_gateways_still_require_keys_even_if_named_ollama() {
+        let mut config: Config = serde_json::from_str(
+            r#"{
+            "custom_providers":[{"id":"ollama","base_url":"http://localhost:11434/v1"}]
+        }"#,
+        )
+        .unwrap();
+        config.set_provider("ollama").unwrap();
+        assert!(config.requires_api_key());
+        assert_eq!(config.active_kind(), ProviderKind::OpenAICompatible);
+    }
+
+    #[test]
+    fn confirmed_model_is_saved_only_for_unconfigured_providers() {
+        let (_, root) = context_config_file("confirmed-model");
+        let path = root.join("config.json");
+        let mut expected = serde_json::json!({
+            "provider": "openai",
+            "model": "explicit",
+            "base_url": "http://localhost:8080/v1",
+            "custom_providers": [{"id": "model_fixture", "base_url": "http://localhost:8081/v1"}],
+            "other": [1, 2]
+        });
+        fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+        let mut config = Config::load_from(path.clone()).unwrap();
+        config.select_model("temporary").unwrap();
+        config.set_provider("model_fixture").unwrap();
+        assert!(config.model.is_empty());
+        config.api_key = Some("runtime-only".into());
+        config.select_model("chosen").unwrap();
+        config.set_provider("openai").unwrap();
+        assert_eq!(config.model, "explicit");
+        assert_eq!(config.base_url, "http://localhost:8080/v1");
+        config.set_provider("model_fixture").unwrap();
+        assert_eq!(config.model, "chosen");
+        config.select_model("changed").unwrap();
+        expected["remembered_models"] = serde_json::json!({"model_fixture": "changed"});
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+        let mut reloaded = Config::load_from(path).unwrap();
+        reloaded.set_provider("model_fixture").unwrap();
+        assert_eq!(reloaded.model, "changed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn builtin_registry_is_the_three_main_providers() {
         let config = Config::default();
         let providers = config.providers();
@@ -702,6 +870,7 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta"
         );
         assert!(providers.iter().all(|p| !p.is_custom));
+        assert!(providers.iter().all(|p| p.default_model.is_empty()));
         assert!(config.find_provider("acme").is_none());
         assert!(config.find_provider("beta").is_none());
     }
@@ -717,6 +886,8 @@ mod tests {
             ("low", crate::api::types::ReasoningEffort::Low),
             ("medium", crate::api::types::ReasoningEffort::Medium),
             ("high", crate::api::types::ReasoningEffort::High),
+            ("xhigh", crate::api::types::ReasoningEffort::XHigh),
+            ("max", crate::api::types::ReasoningEffort::Max),
         ] {
             let json = serde_json::json!({"reasoning_effort": value});
             let config: Config = serde_json::from_value(json).unwrap();
@@ -746,10 +917,28 @@ mod tests {
     }
 
     #[test]
+    fn load_from_rejects_unknown_or_ambiguous_startup_provider() {
+        let (_, root) = context_config_file("invalid-startup");
+        let path = root.join("config.json");
+        for provider in ["unknown-startup", "open"] {
+            let settings = serde_json::json!({
+                "provider": provider,
+                "base_url": "https://proxy.example.test/v1",
+                "model": "fixture",
+                "custom_providers": [{"id": "open-local", "base_url": "http://localhost:8080/v1"}]
+            });
+            fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            let error = Config::load_from(path.clone()).unwrap_err();
+            assert!(error.to_string().contains(provider), "{error}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn load_from_a_missing_file_uses_defaults() {
         let (_, root) = context_config_file("load-missing");
         let config = Config::load_from(root.join("absent.json")).unwrap();
-        assert_eq!(config.config_path, None);
+        assert_eq!(config.config_path, Some(root.join("absent.json")));
         assert_eq!(config.temperature, None);
         let _ = fs::remove_dir_all(root);
     }
@@ -782,11 +971,10 @@ mod tests {
             config.api_key_for_provider("acme").as_deref(),
             Some("acme-key")
         );
-        // No name → falls back to the id; no model → availability-based.
+        // No name → falls back to the id. No model → wait for a choice.
         let beta = config.find_provider("beta").unwrap();
         assert_eq!(beta.name, "beta");
         assert_eq!(beta.default_model, "");
-        assert!(beta.availability_based_model());
         // Custom ids may not shadow the built-ins.
         let shadowing: Config = serde_json::from_str(
             r#"{"custom_providers": [{"id": "openai", "base_url": "https://evil.example/v1"}]}"#,
@@ -830,15 +1018,17 @@ mod tests {
         config.set_provider("anthropic").unwrap();
         assert_eq!(config.provider, "anthropic");
         assert_eq!(config.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(config.model, "claude-sonnet-4-5");
+        assert_eq!(
+            config.model,
+            env::var("ANTHROPIC_MODEL").unwrap_or_default()
+        );
 
         config.set_provider("acme").unwrap();
         assert_eq!(config.provider, "acme");
         assert_eq!(config.base_url, "https://api.acme.example/v1");
         assert_eq!(config.model, "acme-model-9");
 
-        // An empty `model` entry stays empty: it is resolved from the
-        // endpoint's live model list at runtime.
+        // An omitted model stays empty until the user chooses one.
         let mut config: Config = serde_json::from_str(
             r#"{"custom_providers": [{"id": "local", "base_url": "http://127.0.0.1:11434/v1"}]}"#,
         )

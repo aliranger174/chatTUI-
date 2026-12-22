@@ -17,17 +17,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, overlay: Overlay) {
         Overlay::Models { selected } => models(frame, area, app, selected),
         Overlay::Providers { selected } => providers(frame, area, app, selected),
         Overlay::Effort { selected } => effort(frame, area, app, selected),
-        Overlay::ToolDetail { selected } => tool_detail(frame, area, app, selected),
     }
 }
 
 fn shortcuts(frame: &mut Frame, area: Rect) {
-    let rows: [(&str, &str); 11] = [
+    let rows = [
         ("enter", "send message"),
         ("esc", "close popup · interrupt stream"),
         ("ctrl+h", "conversation history"),
-        ("ctrl+t", "inspect tool activity"),
         ("ctrl+g", "copy code blocks"),
+        ("left drag", "copy transcript on release"),
         ("ctrl+r", "show / hide model reasoning"),
         ("pgup / pgdn / wheel", "scroll transcript"),
         ("up / down", "prompt history"),
@@ -69,17 +68,12 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
 /// The most wrapped rows of a shell command the approval card shows.
 const APPROVAL_COMMAND_ROWS: usize = 16;
 
-/// The tool-approval prompt: what the agent wants to do, so the user can
-/// answer `y` / `n`. Shown while the agent is paused in manual approval (see
-/// `/approve`); `ctrl+t` opens the diff or command in the inspector.
+/// Show the pending tool call and the keys that approve, deny or interrupt it.
 pub fn approval(frame: &mut Frame, area: Rect, call: &ToolCall, page: usize) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Approve this tool call?", Style::new().bold()),
-            Span::styled(
-                "   y approve · n deny · ctrl+t details · esc interrupt",
-                theme::dim(),
-            ),
+            Span::styled("   y approve · n deny · esc interrupt", theme::dim()),
         ]),
         Line::from(""),
     ];
@@ -97,8 +91,7 @@ pub fn approval(frame: &mut Frame, area: Rect, call: &ToolCall, page: usize) {
 
 /// The body of the approval card. A shell command is shown wrapped, up to
 /// `max_rows` rows and with a note when more follow, because it is exactly
-/// what the user is being asked to allow; file changes show the path and size
-/// (the diff is behind `ctrl+t`).
+/// what the user is being asked to allow. File changes show the path and line counts.
 fn approval_lines(
     call: &ToolCall,
     width: usize,
@@ -176,57 +169,6 @@ fn approval_lines(
         ))],
         other => vec![header(other.to_string())],
     }
-}
-
-/// The `ctrl+t` tool inspector: what a write/edit/list/bash call actually
-/// did — added/removed lines for writes and edits, the full command and its
-/// output for bash. Same toggle mechanic as the reasoning blocks: the key
-/// opens it, the same key (or `esc`) closes it.
-fn tool_detail(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
-    let items = app.tool_details();
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Tool activity", Style::new().bold()),
-            Span::styled("   ↑↓ switch · ctrl+t / esc close", theme::dim()),
-        ]),
-        Line::from(""),
-    ];
-    let index = selected.min(items.len().saturating_sub(1));
-    let Some(item) = items.get(index) else {
-        lines.push(Line::styled(
-            "no tool activity to inspect yet",
-            theme::dim(),
-        ));
-        render_card(frame, area, lines);
-        return;
-    };
-    lines.push(Line::from(vec![
-        Span::styled("🔧 ", Style::new().fg(Color::Yellow).bold()),
-        Span::styled(theme::clamp_text(&item.title, 120), Style::new().bold()),
-        Span::styled(format!("   ({}/{})", index + 1, items.len()), theme::dim()),
-    ]));
-    lines.push(Line::from(""));
-    // Bounded view: enough lines to inspect, never enough to overflow.
-    let max_detail = 28usize;
-    for raw in item.lines.iter().take(max_detail) {
-        let style = if raw.starts_with("+ ") {
-            Style::new().fg(Color::Green)
-        } else if raw.starts_with("- ") {
-            Style::new().fg(theme::ERROR_COLOR)
-        } else if raw.starts_with("$ ") {
-            Style::new().fg(theme::ACCENT).bold()
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(theme::clamp_text(raw, 500), style)));
-    }
-    if item.lines.len() > max_detail {
-        lines.push(Line::from(Span::styled(
-            format!("… {} more lines", item.lines.len() - max_detail),
-            theme::dim(),
-        )));
-    }
-    render_card(frame, area, lines);
 }
 
 fn history(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
@@ -343,6 +285,12 @@ fn models(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
                 theme::dim(),
             ));
         }
+        if !app.models.loading {
+            lines.push(Line::styled(
+                "esc to close · /model <id> for manual entry",
+                theme::dim(),
+            ));
+        }
         render_card(frame, area, lines);
         return;
     }
@@ -391,22 +339,31 @@ fn providers(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
 
     let registry = app.config.providers();
     let selected = selected.min(registry.len().saturating_sub(1));
-    for (index, provider) in registry.iter().enumerate() {
+    for (index, provider) in registry.into_iter().enumerate() {
         let is_selected = index == selected;
         let is_active = provider.id == app.config.provider;
         let marker = if is_selected { "> " } else { "  " };
         let has_key = app.config.api_key_for_provider(&provider.id).is_some();
-        let key_status = if has_key { "key configured" } else { "no key" };
+        let key_status = if has_key {
+            "key configured"
+        } else if provider.kind == crate::api::providers::ProviderKind::Ollama {
+            "key optional"
+        } else {
+            "no key"
+        };
 
         let custom_tag = if provider.is_custom {
             "  · custom"
         } else {
             ""
         };
-        let label = format!(
-            "{marker}{:<13} · {}{}",
-            provider.name, provider.base_url, custom_tag
-        );
+        let provider = app.config.resolved_profile(provider);
+        let endpoint = crate::app::providers::display_endpoint(if is_active {
+            &app.config.base_url
+        } else {
+            &provider.base_url
+        });
+        let label = format!("{marker}{:<13} · {endpoint}{custom_tag}", provider.name);
         let meta = if is_active {
             format!("  · active ({key_status})")
         } else {
@@ -424,7 +381,7 @@ fn providers(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     }
     lines.push(Line::from(""));
     lines.push(Line::styled(
-        "add your own OpenAI-compatible endpoint under \"custom_providers\" in config.json",
+        "add OpenAI-compatible or Ollama endpoints under \"custom_providers\" in config.json",
         theme::dim(),
     ));
     render_card(frame, area, lines);
@@ -574,7 +531,7 @@ mod tests {
         app.overlay = Some(Overlay::Models { selected: 0 });
         app.models.loading = true;
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
 
         // loaded, with the active model marked
@@ -582,7 +539,7 @@ mod tests {
         app.models.ids = vec!["a/1".into(), "b/2".into()];
         app.overlay = Some(Overlay::Models { selected: 1 });
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
 
         // error state
@@ -590,24 +547,61 @@ mod tests {
         app.models.error = Some("HTTP 401".into());
         app.overlay = Some(Overlay::Models { selected: 0 });
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
 
         // providers overlay
         app.overlay = Some(Overlay::Providers { selected: 0 });
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
         app.overlay = Some(Overlay::Providers { selected: 1 });
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
 
         // reasoning effort overlay
         app.overlay = Some(Overlay::Effort { selected: 2 });
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
+    }
+
+    #[test]
+    fn provider_picker_shows_resolved_endpoints_without_query_credentials() {
+        let mut config: Config = serde_json::from_str(
+            r#"{
+            "provider":"private-gateway",
+            "base_url":"https://api.example.test/proxy/v1?token=secret",
+            "custom_providers":[{
+                "id":"private-gateway",
+                "base_url":"https://api.example.test/proxy/v1?token=secret"
+            }]
+        }"#,
+        )
+        .unwrap();
+        let mut initial = config.find_provider("openai").unwrap();
+        initial.base_url = "https://startup.example.test/path/v1?token=secret".into();
+        config.initial_provider = Some(initial);
+        let mut app = App::new(config, SessionManager::for_tests());
+        app.overlay = Some(Overlay::Providers { selected: 3 });
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
+            .unwrap();
+
+        let screen = (0..24)
+            .map(|y| {
+                (0..120)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("api.example.test/proxy/v1"), "{screen}");
+        assert!(screen.contains("startup.example.test/path/v1"), "{screen}");
+        assert!(!screen.contains("token"), "{screen}");
+        assert!(!screen.contains("secret"), "{screen}");
     }
 
     #[test]
@@ -620,7 +614,7 @@ mod tests {
         app.overlay = Some(Overlay::Effort { selected: 4 });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
 
         let screen = (0..24)
@@ -631,7 +625,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        for level in ["auto", "off", "low", "medium", "high"] {
+        for level in ["auto", "off", "low", "medium", "high", "xhigh", "max"] {
             assert!(screen.contains(level), "{level} missing from:\n{screen}");
         }
         assert!(screen.contains("· active"), "{screen}");
@@ -811,7 +805,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| crate::ui::render(frame, &app))
+            .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
             .unwrap();
         let buffer = terminal.backend().buffer();
 

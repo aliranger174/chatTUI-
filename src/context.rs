@@ -1,7 +1,7 @@
 //! Request-only context budgets, tool pruning, and rolling summaries.
 
 use crate::api::client::ApiClient;
-use crate::api::types::{CompletionRequest, Message, Role, TokenUsage, ToolDefinition};
+use crate::api::types::{CompletionRequest, Message, Role, TokenUsage, ToolCall, ToolDefinition};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -160,6 +160,50 @@ fn prune_tools(messages: &mut [Message], protected: usize) -> usize {
     pruned
 }
 
+/// A complete write can exceed the next request's entire input budget.
+/// Keep its path and paired outcome. This projection is never executed.
+fn abbreviated_write(call: &ToolCall) -> Option<String> {
+    if call.name != "write_file" || call.arguments.len() <= TOOL_EXCERPT_BYTES {
+        return None;
+    }
+    let mut args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    let bytes = args["content"].as_str()?.len();
+    if bytes <= TOOL_EXCERPT_BYTES {
+        return None;
+    }
+    args["content"] = format!(
+        "[File content omitted from context ({bytes} bytes). See the tool result for the outcome.]"
+    )
+    .into();
+    Some(args.to_string())
+}
+
+pub(crate) fn prune_writes(messages: &mut [Message], mut excess: usize) -> usize {
+    let mut writes: Vec<_> = messages
+        .iter_mut()
+        .filter_map(|m| m.tool_calls.as_mut())
+        // A signature on the first call can cover the entire assistant turn.
+        .filter(|calls| calls.iter().all(|call| call.signature.is_none()))
+        .flatten()
+        .filter(|call| call.name == "write_file")
+        .collect();
+    // Keep smaller files in context when one large write accounts for the excess.
+    writes.sort_by_key(|call| std::cmp::Reverse(call.arguments.len()));
+    let mut pruned = 0;
+    for call in writes {
+        if let Some(args) = abbreviated_write(call) {
+            let saved = text_tokens(&call.arguments).saturating_sub(text_tokens(&args));
+            call.arguments = args;
+            pruned += 1;
+            if saved >= excess {
+                break;
+            }
+            excess -= saved;
+        }
+    }
+    pruned
+}
+
 fn keep_tail(messages: &[Message], cut: usize) -> Vec<Message> {
     let latest_user = messages
         .iter()
@@ -225,7 +269,9 @@ fn summary_prompt(
         transcript.push_str(&format!("\n{:?}: {}\n", message.role, content));
         if let Some(calls) = &message.tool_calls {
             for call in calls {
-                transcript.push_str(&format!("Tool {}: {}\n", call.name, call.arguments));
+                let abbreviated = abbreviated_write(call);
+                let args = abbreviated.as_deref().unwrap_or(&call.arguments);
+                transcript.push_str(&format!("Tool {}: {args}\n", call.name));
             }
         }
     }
@@ -271,8 +317,18 @@ pub async fn prepare(
     let cut = tail_start(&source.messages, target);
     let mut pruned = source.messages.clone();
     report.pruned = prune_tools(&mut pruned, cut);
-    projected = with_summary(&pruned, source.previous.as_ref());
-    report.input_tokens = estimate(&projected, &request.tools);
+    if report.pruned > 0 {
+        projected = with_summary(&pruned, source.previous.as_ref());
+        report.input_tokens = estimate(&projected, &request.tools);
+    }
+    if report.input_tokens > budget.input {
+        let omitted = prune_writes(&mut pruned, report.input_tokens - budget.input);
+        if omitted > 0 {
+            report.pruned += omitted;
+            projected = with_summary(&pruned, source.previous.as_ref());
+            report.input_tokens = estimate(&projected, &request.tools);
+        }
+    }
     if focus.is_none() && report.input_tokens <= budget.input {
         return Ok(PreparedContext {
             messages: projected,
@@ -292,7 +348,7 @@ pub async fn prepare(
         .any(|(index, m)| m.role != Role::System && Some(index) != latest_user);
     ensure!(has_older && boundary.is_some(),
         "current task cannot be compacted safely; shorten it, start /new, or increase the window with /context <tokens>");
-    let tail = keep_tail(&source.messages, cut);
+    let tail = keep_tail(&pruned, cut);
     ensure!(estimate(&tail, &request.tools).saturating_add(SUMMARY_OUTPUT) <= budget.input,
         "current task and tools exceed the context budget; shorten the current task or increase the window with /context <tokens>");
     // Summarize the unpruned history: test outcomes and failures live in tool
@@ -334,7 +390,7 @@ pub async fn prepare(
 pub(crate) mod fixtures {
     use super::*;
     use crate::api::providers::ChatBackend;
-    use crate::api::types::{Failure, StreamEvent};
+    use crate::api::types::{CompletedTurn, Failure, StreamEvent};
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{
@@ -360,7 +416,7 @@ pub(crate) mod fixtures {
             &self,
             request: &CompletionRequest,
             tx: Sender<StreamEvent>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<CompletedTurn, Failure>> + Send + '_>> {
             let request = request.clone();
             self.requests.lock().unwrap().push(request.clone());
             Box::pin(async move {
@@ -392,13 +448,13 @@ pub(crate) mod fixtures {
                         .map(|m| m.content.chars().count() as u64 / 4)
                         .sum::<u64>();
                 tx.send(StreamEvent::Delta(answer.into())).await.unwrap();
-                tx.send(StreamEvent::Usage(TokenUsage {
-                    prompt_tokens,
-                    completion_tokens: answer.len() as u64 / 4,
-                }))
-                .await
-                .unwrap();
-                Ok(())
+                Ok(CompletedTurn {
+                    calls: Vec::new(),
+                    usage: Some(TokenUsage {
+                        prompt_tokens,
+                        completion_tokens: answer.len() as u64 / 4,
+                    }),
+                })
             })
         }
     }
@@ -449,7 +505,86 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::types::ToolCall;
+
+    #[tokio::test]
+    async fn an_oversized_write_does_not_displace_other_file_bodies_that_fit() {
+        let write = |id: &str, size| {
+            let args = serde_json::json!({"path":id, "content":"x".repeat(size)});
+            ToolCall::new(id, "write_file", args.to_string())
+        };
+        let small = write("small", 3000);
+        let large = write("large", 80_000);
+        let source = ContextInput {
+            messages: vec![
+                Message::new(Role::User, "write two files"),
+                Message::new(Role::Assistant, "").with_tool_calls(vec![small.clone(), large]),
+                Message::tool_result("small", "wrote small"),
+                Message::tool_result("large", "wrote large"),
+            ],
+            boundaries: vec![(0, 0), (1, 1)],
+            previous: None,
+        };
+        let (client, _) = fixtures::client(false, 0);
+        let prepared = prepare(
+            &client,
+            &fixtures::request(&source),
+            &source,
+            fixtures::budget(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.report.pruned, 1);
+        let calls = prepared.messages[1].tool_calls.as_ref().unwrap();
+        assert_eq!(calls[0], small);
+        assert!(calls[1].arguments.contains("80000 bytes"));
+        assert_eq!(
+            prepared.report.input_tokens,
+            estimate(&prepared.messages, &[])
+        );
+    }
+
+    #[tokio::test]
+    async fn write_replay_keeps_content_when_it_fits_and_never_rewrites_signed_batches() {
+        let args = serde_json::json!({"path":"file", "content":"x".repeat(80_000)});
+        let mut source = ContextInput {
+            messages: vec![
+                Message::new(Role::User, "write a file"),
+                Message::new(Role::Assistant, "").with_tool_calls(vec![
+                    ToolCall::new("a", "read_file", r#"{"path":"a"}"#),
+                    ToolCall::new("b", "write_file", args.to_string()),
+                ]),
+                Message::tool_result("a", "hello"),
+                Message::tool_result("b", "wrote file"),
+            ],
+            boundaries: vec![(0, 0), (1, 1)],
+            previous: None,
+        };
+        let (client, captures) = fixtures::client(false, 0);
+        let request = fixtures::request(&source);
+        let large = Budget::resolve("fixture", "fixture", &ContextConfig::default(), None).unwrap();
+        let full = prepare(&client, &request, &source, large, None)
+            .await
+            .unwrap();
+        assert_eq!(full.messages, source.messages);
+        let small = prepare(&client, &request, &source, fixtures::budget(), None)
+            .await
+            .unwrap();
+        assert_eq!(small.report.pruned, 1);
+        assert_eq!(small.messages[2..], source.messages[2..]);
+        assert_eq!(source.messages, request.messages);
+        source.messages[1].tool_calls.as_mut().unwrap()[0].signature = Some("opaque".into());
+        assert!(
+            prepare(&client, &request, &source, fixtures::budget(), None)
+                .await
+                .is_err()
+        );
+        assert!(captures.lock().unwrap().is_empty());
+        let notes = summary_prompt(&source.messages, None, "");
+        assert!(notes[1].content.contains("omitted"));
+        assert!(notes[1].content.contains("file"));
+        assert!(notes[1].content.len() < 2000);
+    }
 
     fn history() -> Vec<Message> {
         let mut messages = vec![Message::new(Role::System, "keep instructions")];
@@ -832,13 +967,9 @@ mod tests {
             let mut counts = Vec::new();
             for messages in [original.clone(), prepared.messages] {
                 let request = CompletionRequest::new(messages, "fixture-model".into(), None);
-                let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-                client.stream_request(request, tx).await.unwrap();
-                while let Some(event) = rx.recv().await {
-                    if let crate::api::types::StreamEvent::Usage(usage) = event {
-                        counts.push(usage.prompt_tokens);
-                    }
-                }
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let turn = client.stream_request(request, tx).await.unwrap();
+                counts.push(turn.usage.unwrap().prompt_tokens);
             }
             assert_eq!(counts.len(), 2);
             assert!(

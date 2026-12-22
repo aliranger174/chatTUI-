@@ -54,13 +54,14 @@ pub fn with_border(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     let mut out = vec![Line::styled(format!("╭{rule}╮"), dim())];
     for line in lines {
         let used = line_width(&line);
-        let mut spans = Vec::with_capacity(line.spans.len() + 3);
+        let mut spans = Vec::with_capacity(line.spans.len() + 2);
         spans.push(Span::styled("│ ", dim()));
         spans.extend(line.spans);
-        if used < inner {
-            spans.push(Span::styled(" ".repeat(inner - used), dim()));
-        }
-        spans.push(Span::styled(" │", dim()));
+        // Keep padding with the border, outside the selectable spans.
+        spans.push(Span::styled(
+            format!("{:>width$}", "│", width = inner - used + 2),
+            dim(),
+        ));
         out.push(Line::from(spans));
     }
     out.push(Line::styled(format!("╰{rule}╯"), dim()));

@@ -9,7 +9,7 @@
 //! - [`commands`]: slash commands and the slash popup
 //! - [`streaming`]: running a chat request, consuming its tokens, and the
 //!   agent's tool rounds (which pause for the user's OK in manual approval)
-//! - [`models`]: the `/model` picker and availability-based default models
+//! - [`models`]: the `/model` picker and model selection
 //! - [`providers`]: the `/provider` picker and switching
 //! - [`overlay`]: the full-screen popups (shortcuts, history, code, models)
 
@@ -25,14 +25,13 @@ pub use commands::SLASH_COMMANDS;
 pub use models::ModelCatalog;
 pub use overlay::Overlay;
 
-use crate::api::types::{StreamEvent, ToolCall};
+use crate::api::types::{CompletedTurn, StreamEvent, ToolCall};
 use crate::config::Config;
 use crate::sandbox::os_isolation::OsIsolation;
 use crate::sandbox::permissions::{PermissionMode, ToolKind};
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::session::manager::SessionManager;
 use anyhow::Result;
-use std::collections::HashSet;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -72,11 +71,36 @@ pub enum Cell {
         args: String,
         id: String,
     },
+    /// Keep only the write summary here. The full body stays in history.
+    Write {
+        id: String,
+        path: String,
+        lines: usize,
+    },
     ToolResult {
         id: String,
         content: String,
         is_error: bool,
     },
+}
+
+impl Cell {
+    fn tool_call(name: &str, arguments: &str, id: &str) -> Self {
+        if name == "write_file" {
+            let args = serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+            let content = args["content"].as_str().unwrap_or_default();
+            return Self::Write {
+                id: id.into(),
+                path: args["path"].as_str().unwrap_or("?").into(),
+                lines: content.lines().count(),
+            };
+        }
+        Self::ToolCall {
+            name: name.into(),
+            args: arguments.into(),
+            id: id.into(),
+        }
+    }
 }
 
 /// What the status row shows while the API client waits out a retry backoff.
@@ -97,10 +121,10 @@ pub struct RetryView {
 }
 
 /// A clipboard request whose utility probe is still running on a worker.
-pub(crate) struct ClipboardPending {
-    pub text: String,
-    pub lang: String,
-    pub lines: usize,
+struct ClipboardPending {
+    task: JoinHandle<(String, Option<String>)>,
+    /// A code block gets a transcript notice. Mouse copies use the footer.
+    block: Option<String>,
 }
 
 /// One ordered agent tool round. Either parked on approval or polling one
@@ -143,13 +167,9 @@ pub struct App {
     /// Handle for the in-flight LLM request task so `interrupt()` can abort
     /// it (dropping the request future closes the HTTP stream) instead of
     /// leaving it running after the user cancelled.
-    stream_task: Option<JoinHandle<()>>,
+    stream_task: Option<JoinHandle<Result<CompletedTurn>>>,
     pub models: ModelCatalog,
     models_rx: Option<Receiver<Result<Vec<String>>>>,
-    /// Whether the in-flight model-list fetch is a background
-    /// availability-based default-model pick (`true`) rather than a fetch
-    /// the `/model` picker explicitly requested (`false`).
-    models_fetch_auto: bool,
     pub composer: String,
     /// Byte offset of the editing cursor inside `composer` (char boundary).
     pub cursor: usize,
@@ -166,7 +186,6 @@ pub struct App {
     pub should_quit: bool,
     // Agent / Sandbox state
     pub sandbox: Sandbox,
-    pub pending_tool_calls: Vec<ToolCall>,
     pub agent_mode: bool,
     /// `/approve`: `false` = auto (no extra prompts; configured `ask-*`
     /// modes still ask), `true` = manual (the agent pauses for the user's OK
@@ -181,18 +200,14 @@ pub struct App {
     pub agent_repeat_failures: usize,
     /// Rounds in a row where every tool result was an error.
     pub agent_consecutive_failures: usize,
-    /// Ids of tool calls whose arguments arrived unparseable (a stream cut
-    /// mid-arguments). They get an explicit truncation error instead of a
-    /// misleading "missing field", and are persisted with clean JSON.
-    pub truncated_tool_calls: HashSet<String>,
     /// Live retry state for the animated status row; `None` outside a
     /// same-model retry backoff.
     pub retry_state: Option<RetryView>,
     /// Last persistence error, to avoid flooding the transcript while still
     /// making unsaved history impossible to mistake for a successful save.
     save_failure: Option<String>,
-    pub(crate) clipboard_task: Option<JoinHandle<Option<String>>>,
-    pub(crate) clipboard_pending: Option<ClipboardPending>,
+    clipboard_pending: Option<ClipboardPending>,
+    copy_feedback: Option<(String, Instant)>,
 }
 
 impl App {
@@ -271,7 +286,6 @@ impl App {
             stream_task: None,
             models: ModelCatalog::default(),
             models_rx: None,
-            models_fetch_auto: false,
             composer: String::new(),
             cursor: 0,
             prompt_history: Vec::new(),
@@ -284,17 +298,15 @@ impl App {
             delete_armed: None,
             should_quit: false,
             sandbox,
-            pending_tool_calls: Vec::new(),
             agent_mode: true, // Agent mode enabled by default when sandbox enabled
             manual_approval: false,
             tool_round: None,
             agent_last_round_key: None,
             agent_repeat_failures: 0,
             agent_consecutive_failures: 0,
-            truncated_tool_calls: HashSet::new(),
             retry_state: None,
             save_failure: None,
-            clipboard_task: None,
+            copy_feedback: None,
             clipboard_pending: None,
         };
         app.rebuild_cells();
@@ -307,12 +319,6 @@ impl App {
         if let Some(error) = isolation_error {
             app.push_error(format!("sandbox {error}"));
         }
-        // For providers whose default model is availability-based (custom
-        // providers without an explicit `model`),
-        // resolve the default against the endpoint's live model list in the
-        // background. Silently keeps the built-in default when the fetch
-        // fails or no key is configured.
-        app.request_available_default();
         app
     }
 
@@ -325,20 +331,16 @@ impl App {
                     if let Some(reasoning) = &message.reasoning {
                         self.cells.push(Cell::Reasoning(reasoning.clone(), message.reasoning_secs));
                     }
-                    if let Some(tool_calls) = &message.tool_calls {
-                        // Show tool calls as cells
-                        for tc in tool_calls {
-                            self.cells.push(Cell::ToolCall {
-                                name: tc.name.clone(),
-                                args: tc.arguments.clone(),
-                                id: tc.id.clone(),
-                            });
-                        }
-                        if !message.content.is_empty() {
-                            self.cells.push(Cell::Assistant(message.content.clone()));
-                        }
-                    } else if !message.content.is_empty() || message.reasoning.is_none() {
+                    if !message.content.is_empty()
+                        || (message.reasoning.is_none() && message.tool_calls.is_none())
+                    {
                         self.cells.push(Cell::Assistant(message.content.clone()));
+                    }
+                    if let Some(calls) = &message.tool_calls {
+                        for tc in calls {
+                            self.cells
+                                .push(Cell::tool_call(&tc.name, &tc.arguments, &tc.id));
+                        }
                     }
                 }
                 "tool" => {
@@ -405,7 +407,6 @@ impl App {
         }
         self.streaming = false;
         self.stream_started = None;
-        self.pending_tool_calls.clear();
         if let Some(round) = self.tool_round.take() {
             for call in round.calls.iter().skip(round.next) {
                 let note = "interrupted by the user before this tool could run".to_string();
@@ -415,7 +416,6 @@ impl App {
             }
         }
         self.reset_agent_health();
-        self.truncated_tool_calls.clear();
         self.retry_state = None;
         self.finish_partial();
     }
@@ -527,11 +527,10 @@ impl App {
     /// Whether the screen can change without input (spinners, countdowns,
     /// background work landing), so the loop must keep redrawing.
     pub fn is_animating(&self) -> bool {
-        self.streaming
+        ((self.streaming || self.tool_round.is_some()) && !self.awaiting_approval())
             || self.context_preparing
-            || self.tool_round.is_some()
             || self.models_rx.is_some()
-            || self.clipboard_task.is_some()
+            || self.clipboard_pending.is_some()
             || self.retry_state.is_some()
             || self.quit_primed()
     }
@@ -584,11 +583,8 @@ impl App {
     }
 
     pub(crate) fn push_tool_call(&mut self, tc: &ToolCall) {
-        self.cells.push(Cell::ToolCall {
-            name: tc.name.clone(),
-            args: tc.arguments.clone(),
-            id: tc.id.clone(),
-        });
+        self.cells
+            .push(Cell::tool_call(&tc.name, &tc.arguments, &tc.id));
     }
 
     pub(crate) fn push_tool_result(&mut self, id: String, content: String, is_error: bool) {
@@ -623,9 +619,23 @@ impl Drop for App {
         if let Some(task) = &self.stream_task {
             task.abort();
         }
-        if let Some(task) = &self.clipboard_task {
+        if let Some(pending) = &self.clipboard_pending {
+            pending.task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    async fn set_stream_result(&mut self, result: Result<CompletedTurn>) {
+        if let Some(task) = self.stream_task.take() {
             task.abort();
         }
+        let task = tokio::spawn(std::future::ready(result));
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        self.stream_task = Some(task);
     }
 }
 
@@ -723,6 +733,7 @@ mod tests {
         app.stream_task = Some(tokio::spawn(async move {
             std::future::pending::<()>().await;
             let _ = stopped_tx.send(());
+            Ok(CompletedTurn::default())
         }));
         tokio::task::yield_now().await;
         tx.try_send(StreamEvent::Reasoning("late reasoning".into()))
@@ -734,9 +745,6 @@ mod tests {
             max: 3,
             reason: "retry".into(),
         });
-        app.pending_tool_calls
-            .push(ToolCall::new("c1", "write_file", "{}"));
-        app.truncated_tool_calls.insert("c1".into());
 
         app.escape();
         app.receive_token().await;
@@ -749,8 +757,6 @@ mod tests {
         assert!(app.stream_task.is_none());
         assert!(app.tokens.is_none());
         assert!(app.retry_state.is_none());
-        assert!(app.pending_tool_calls.is_empty());
-        assert!(app.truncated_tool_calls.is_empty());
         assert!(matches!(
             app.cells.as_slice(),
             [Cell::Reasoning(text, Some(_))] if text == "saved reasoning"
@@ -761,6 +767,7 @@ mod tests {
             .try_send(StreamEvent::Delta("next answer".into()))
             .unwrap();
         drop(next_tx);
+        app.set_stream_result(Ok(CompletedTurn::default())).await;
         app.streaming = true;
         app.tokens = Some(next_rx);
         app.receive_token().await;

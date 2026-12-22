@@ -3,7 +3,8 @@
 //! overlay lives here; the rendering side is in `crate::ui::overlay`.
 
 use crate::api::types::ReasoningEffort;
-use crate::app::{App, Cell};
+use crate::app::{App, Cell, ClipboardPending};
+use std::time::{Duration, Instant};
 
 /// Full-screen popups rendered on top of the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,15 +15,6 @@ pub enum Overlay {
     Models { selected: usize },
     Providers { selected: usize },
     Effort { selected: usize },
-    ToolDetail { selected: usize },
-}
-
-/// One inspectable tool activity for the `ctrl+t` overlay: what a write,
-/// edit, list or bash call actually did. Reads are deliberately absent —
-/// their windowed content is for the model, not the user's screen.
-pub struct ToolDetailItem {
-    pub title: String,
-    pub lines: Vec<String>,
 }
 
 impl App {
@@ -207,218 +199,115 @@ impl App {
         }
     }
 
-    // -- tool detail ----------------------------------------------------------
-
-    /// Every inspectable tool activity in the conversation, in order:
-    /// writes show their added lines, edits their removed + added lines,
-    /// bash its full command and output. Re-derived from the transcript
-    /// cells on demand (like `code_blocks`), so nothing extra is stored.
-    pub fn tool_details(&self) -> Vec<ToolDetailItem> {
-        let mut items = Vec::new();
-        for (position, cell) in self.cells.iter().enumerate() {
-            let Cell::ToolCall { name, args, id } = cell else {
-                continue;
-            };
-            let args_v = serde_json::from_str::<serde_json::Value>(args).ok();
-            // Ids can be reused in later turns (especially by Gemini). The
-            // result belongs to this call, not the last result with its id.
-            let result = self.cells[position + 1..].iter()
-                .take_while(|next| match next {
-                    Cell::User(_) | Cell::Assistant(_) | Cell::Reasoning(..) => false,
-                    Cell::ToolCall { id: next_id, .. } if next_id == id => false,
-                    _ => true,
-                })
-                .find_map(|next| match next {
-                    Cell::ToolResult { id: rid, content, .. } if rid == id => Some(content.clone()),
-                    _ => None,
-                });
-            match name.as_str() {
-                "write_file" => {
-                    let path = args_v
-                        .as_ref()
-                        .and_then(|v| v["path"].as_str())
-                        .unwrap_or("?");
-                    let content = args_v
-                        .as_ref()
-                        .and_then(|v| v["content"].as_str())
-                        .unwrap_or("");
-                    let mut lines: Vec<String> =
-                        content.lines().map(|l| format!("+ {l}")).collect();
-                    if lines.is_empty() {
-                        lines.push("(empty file)".to_string());
-                    }
-                    items.push(ToolDetailItem {
-                        title: format!("Write {path}"),
-                        lines,
-                    });
-                }
-                "edit_file" => {
-                    let path = args_v
-                        .as_ref()
-                        .and_then(|v| v["path"].as_str())
-                        .unwrap_or("?");
-                    let old = args_v
-                        .as_ref()
-                        .and_then(|v| v["old_string"].as_str())
-                        .unwrap_or("");
-                    let new = args_v
-                        .as_ref()
-                        .and_then(|v| v["new_string"].as_str())
-                        .unwrap_or("");
-                    let mut lines: Vec<String> = old.lines().map(|l| format!("- {l}")).collect();
-                    lines.extend(new.lines().map(|l| format!("+ {l}")));
-                    items.push(ToolDetailItem {
-                        title: format!("Edit {path}"),
-                        lines,
-                    });
-                }
-                "list_files" => {
-                    let path = args_v
-                        .as_ref()
-                        .and_then(|v| v["path"].as_str())
-                        .unwrap_or(".");
-                    let lines = match result {
-                        Some(content) => content.lines().map(str::to_string).collect(),
-                        None => vec!["(no result yet)".to_string()],
-                    };
-                    items.push(ToolDetailItem {
-                        title: format!("List {path}"),
-                        lines,
-                    });
-                }
-                "fetch_url" | "web_search" => {
-                    if let Ok(request) = crate::tools::web::WebRequest::parse(name, args) {
-                        let mut lines = vec![request.argument().to_owned()];
-                        if let Some(content) = result {
-                            lines.extend(content.lines().map(str::to_owned));
-                        }
-                        items.push(ToolDetailItem {
-                            title: request.action().into(),
-                            lines,
-                        });
-                    }
-                }
-                "bash" => {
-                    let cmd = args_v
-                        .as_ref()
-                        .and_then(|v| v["command"].as_str())
-                        .unwrap_or("?");
-                    let mut lines = vec![format!("$ {cmd}"), String::new()];
-                    match result {
-                        Some(content) => {
-                            lines.extend(content.lines().map(str::to_string));
-                        }
-                        None => lines.push("(still running…)".to_string()),
-                    }
-                    items.push(ToolDetailItem {
-                        title: format!("$ {}", crate::ui::theme::clamp_text(cmd, 80)),
-                        lines,
-                    });
-                }
-                _ => {}
-            }
-        }
-        items
-    }
-
-    /// `ctrl+t`: open the tool-detail overlay on the most recent activity,
-    /// or close it when it is already open — the same toggle feel as
-    /// `ctrl+r` for reasoning.
-    pub fn toggle_tool_detail(&mut self) {
-        if self
-            .overlay
-            .is_some_and(|o| matches!(o, Overlay::ToolDetail { .. }))
-        {
-            self.overlay = None;
-            return;
-        }
-        let count = self.tool_details().len();
-        if count == 0 {
-            self.push_notice("no tool activity to inspect yet".into());
-            return;
-        }
-        self.overlay = Some(Overlay::ToolDetail {
-            selected: count - 1,
-        });
-    }
-
-    pub fn move_tool_detail_selection(&mut self, delta: i32) {
-        let len = self.tool_details().len();
-        if len == 0 {
-            return;
-        }
-        if let Some(Overlay::ToolDetail { selected }) = &mut self.overlay {
-            *selected = (*selected as i32 + delta).rem_euclid(len as i32) as usize;
-        }
-    }
-
     /// `Enter` in the code overlay: probe tools on a worker, then send any
     /// OSC 52 sequence from the terminal loop after the worker completes.
     pub fn copy_selected_code(&mut self) {
         let Some(Overlay::Code { selected }) = self.overlay else { return; };
-        if self.clipboard_task.is_some() {
-            self.push_notice("clipboard copy is already in progress".into());
-            self.overlay = None;
-            return;
-        }
-        let blocks = self.code_blocks();
-        let Some(block) = blocks.get(selected) else {
-            self.overlay = None;
+        self.overlay = None;
+        let Some(block) = self.code_blocks().into_iter().nth(selected) else {
             return;
         };
-        let lang = if block.lang.is_empty() { "code".to_string() } else { block.lang.clone() };
-        let text = block.code.clone();
-        let lines = text.lines().count();
-        self.clipboard_pending = Some(crate::app::ClipboardPending {
-            text: text.clone(), lang, lines,
-        });
-        self.clipboard_task = Some(tokio::task::spawn_blocking(move || {
-            crate::clipboard::try_system_clipboard(&text)
-        }));
-        self.push_notice("copying code block…".into());
-        self.overlay = None;
+        let lang = if block.lang.is_empty() {
+            "code"
+        } else {
+            &block.lang
+        };
+        let label = format!("{lang} block ({} lines)", block.code.lines().count());
+        self.start_copy(block.code, Some(label));
     }
 
-    pub async fn receive_clipboard(&mut self) {
-        let Some(task) = self.clipboard_task.as_ref() else { return; };
-        if !task.is_finished() { return; }
-        let task = self.clipboard_task.take().expect("checked above");
-        let Some(pending) = self.clipboard_pending.take() else { return; };
-        let method = match task.await {
-            Ok(method) => method,
-            Err(error) => {
-                self.push_error(format!("clipboard worker failed: {error}"));
-                return;
-            }
+    pub fn copy_selection(&mut self, text: String) {
+        self.start_copy(text, None);
+    }
+
+    fn start_copy(&mut self, text: String, block: Option<String>) {
+        if self.clipboard_pending.is_some() {
+            self.show_copy_feedback("clipboard busy — try again shortly".into());
+            return;
+        }
+        if block.is_some() {
+            self.push_notice("copying code block…".into());
+        } else {
+            self.show_copy_feedback("copying selection…".into());
+        }
+        let task = tokio::task::spawn_blocking(move || {
+            let method = crate::clipboard::try_system_clipboard(&text);
+            (text, method)
+        });
+        self.clipboard_pending = Some(ClipboardPending { task, block });
+    }
+
+    fn show_copy_feedback(&mut self, message: String) {
+        self.copy_feedback = Some((message, Instant::now() + Duration::from_secs(3)));
+    }
+
+    pub fn copy_feedback(&self) -> Option<&str> {
+        self.copy_feedback
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(message, _)| message.as_str())
+    }
+
+    /// Report whether the footer changed, including its expiry on an idle screen.
+    pub async fn receive_clipboard(&mut self) -> bool {
+        let expired = self.copy_feedback.is_some() && self.copy_feedback().is_none();
+        if expired {
+            self.copy_feedback = None;
+        }
+        if !self
+            .clipboard_pending
+            .as_ref()
+            .is_some_and(|pending| pending.task.is_finished())
+        {
+            return expired;
+        }
+        let pending = self.clipboard_pending.take().expect("checked above");
+        let result = match pending.task.await {
+            Ok((text, method)) => crate::clipboard::finish_copy(&text, method),
+            Err(error) => Err(error.into()),
         };
-        match crate::clipboard::finish_copy(&pending.text, method) {
-            Ok(outcome) if outcome.verified => self.push_notice(format!(
-                "copied {} block ({} lines) via {}",
-                pending.lang, pending.lines, outcome.method
-            )),
+        self.report_copy(pending.block, result);
+        true
+    }
+
+    fn report_copy(
+        &mut self,
+        block: Option<String>,
+        result: anyhow::Result<crate::clipboard::CopyOutcome>,
+    ) {
+        let label = block.as_deref().unwrap_or("selection");
+        let failed = result.is_err();
+        let message = match result {
+            Ok(outcome) if outcome.verified => format!("copied {label} via {}", outcome.method),
             Ok(outcome) => {
-                let mut message = format!(
-                    "sent {} block ({} lines) via {} — paste to confirm",
-                    pending.lang, pending.lines, outcome.method
-                );
+                let mut message = format!("sent {label} via {} — paste to confirm", outcome.method);
                 if let Some(hint) = outcome.hint {
                     message.push_str(&format!(" ({hint})"));
                 }
-                self.push_notice(message);
+                message
             }
-            Err(error) => self.push_error(format!("clipboard failed: {error}")),
+            Err(error) => format!("clipboard failed — {error}"),
+        };
+        if block.is_none() {
+            self.show_copy_feedback(message);
+        } else if failed {
+            self.push_error(message);
+        } else {
+            self.push_notice(message);
         }
     }
 
 }
 
-pub(crate) const fn reasoning_efforts() -> [ReasoningEffort; 5] {
+pub(crate) const fn reasoning_efforts() -> [ReasoningEffort; 7] {
     [
         ReasoningEffort::Auto,
         ReasoningEffort::Off,
         ReasoningEffort::Low,
         ReasoningEffort::Medium,
         ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+        ReasoningEffort::Max,
     ]
 }
 
@@ -434,95 +323,77 @@ mod tests {
     }
 
     #[test]
-    fn tool_details_collect_write_edit_bash_but_not_reads() {
+    fn replay_keeps_assistant_text_before_tool_calls_and_results() {
+        use crate::session::manager::ToolCallRecord;
         let mut app = test_app();
-        app.cells.push(Cell::ToolCall {
-            name: "read_file".into(),
-            args: r#"{"path":"a.txt"}"#.into(),
-            id: "r1".into(),
-        });
-        app.cells.push(Cell::ToolResult {
-            id: "r1".into(),
-            content: "     1│hello".into(),
-            is_error: false,
-        });
-        app.cells.push(Cell::ToolCall {
-            name: "edit_file".into(),
-            args: r#"{"path":"b.txt","old_string":"x","new_string":"y1\ny2"}"#.into(),
-            id: "e1".into(),
-        });
-        app.cells.push(Cell::ToolResult {
-            id: "e1".into(),
-            content: "edited b.txt (+2 -1)".into(),
-            is_error: false,
-        });
-        app.cells.push(Cell::ToolCall {
-            name: "bash".into(),
-            args: r#"{"command":"ls -la"}"#.into(),
-            id: "b1".into(),
-        });
-        app.cells.push(Cell::ToolResult {
-            id: "b1".into(),
-            content: "total 8".into(),
-            is_error: false,
-        });
-
-        let items = app.tool_details();
-        assert_eq!(items.len(), 2, "reads stay out of the inspector");
-        assert_eq!(items[0].title, "Edit b.txt");
-        assert!(items[0].lines.contains(&"- x".to_string()));
-        assert!(items[0].lines.contains(&"+ y1".to_string()));
-        assert!(items[0].lines.contains(&"+ y2".to_string()));
-        assert!(items[1].title.starts_with("$ ls -la"));
-        assert!(items[1].lines.iter().any(|l| l == "total 8"));
-    }
-
-    #[test]
-    fn tool_inspector_does_not_confuse_results_when_ids_repeat() {
-        let mut app = test_app();
-        for content in ["first", "second"] {
-            app.cells.push(Cell::ToolCall {
-                name: "bash".into(),
-                args: r#"{"command":"echo hi"}"#.into(),
-                id: "reused".into(),
-            });
-            app.cells.push(Cell::ToolResult {
-                id: "reused".into(),
-                content: content.into(),
-                is_error: false,
-            });
-        }
-        let items = app.tool_details();
-        assert_eq!(items.len(), 2);
-        assert!(items[0].lines.iter().any(|line| line == "first"));
-        assert!(!items[0].lines.iter().any(|line| line == "second"));
-        assert!(items[1].lines.iter().any(|line| line == "second"));
-    }
-
-    #[test]
-    fn toggle_tool_detail_opens_latest_and_closes() {
-        let mut app = test_app();
-        app.toggle_tool_detail();
-        assert!(app.overlay.is_none(), "nothing to inspect yet");
-        assert!(matches!(app.cells.last(), Some(Cell::Notice(_))));
-
-        app.cells.push(Cell::ToolCall {
-            name: "bash".into(),
-            args: r#"{"command":"pwd"}"#.into(),
-            id: "b1".into(),
-        });
-        app.cells.push(Cell::ToolResult {
-            id: "b1".into(),
-            content: "/tmp".into(),
-            is_error: false,
-        });
-        app.toggle_tool_detail();
+        app.sessions
+            .add_assistant_with_tools(
+                "Checking the directory".into(),
+                None,
+                None,
+                vec![ToolCallRecord {
+                    id: "list".into(),
+                    name: "list_files".into(),
+                    arguments: "{}".into(),
+                    signature: None,
+                }],
+                "fixture",
+                "model",
+            )
+            .unwrap();
+        app.sessions
+            .add_tool_result("list", "file.txt", false)
+            .unwrap();
+        app.rebuild_cells();
         assert!(matches!(
-            app.overlay,
-            Some(Overlay::ToolDetail { selected: 0 })
+            app.cells.as_slice(),
+            [
+                Cell::Assistant(_),
+                Cell::ToolCall { .. },
+                Cell::ToolResult { content, .. }
+            ] if content == "file.txt"
         ));
-        app.toggle_tool_detail();
-        assert!(app.overlay.is_none());
+    }
+
+    #[tokio::test]
+    async fn selection_feedback_stays_out_of_history_and_expires() {
+        let mut app = test_app();
+        app.report_copy(
+            None,
+            Ok(crate::clipboard::CopyOutcome {
+                method: "terminal clipboard (OSC 52)".into(),
+                verified: false,
+                hint: None,
+            }),
+        );
+        let message = app.copy_feedback().unwrap();
+        assert!(message.contains("OSC 52") && message.contains("paste to confirm"));
+        assert!(app.cells.is_empty());
+        app.report_copy(
+            None,
+            Ok(crate::clipboard::CopyOutcome {
+                method: "system clipboard".into(),
+                verified: true,
+                hint: None,
+            }),
+        );
+        assert!(app.copy_feedback().unwrap().contains("copied selection"));
+        app.copy_feedback.as_mut().unwrap().1 = std::time::Instant::now();
+        assert!(app.copy_feedback().is_none());
+        assert!(app.receive_clipboard().await);
+        assert!(!app.receive_clipboard().await);
+        assert!(app.cells.is_empty());
+        app.report_copy(
+            Some("rust block (2 lines)".into()),
+            Ok(crate::clipboard::CopyOutcome {
+                method: "system clipboard".into(),
+                verified: true,
+                hint: None,
+            }),
+        );
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Notice(msg)) if msg.contains("copied rust block (2 lines)"))
+        );
     }
 
     #[test]
@@ -574,9 +445,9 @@ mod tests {
         let mut app = test_app();
         app.open_effort();
         app.move_effort_selection(-1);
-        assert!(matches!(app.overlay, Some(Overlay::Effort { selected: 4 })));
+        assert!(matches!(app.overlay, Some(Overlay::Effort { selected: 6 })));
         app.apply_selected_effort();
-        assert_eq!(app.config.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(app.config.reasoning_effort, ReasoningEffort::Max);
 
         let notice_count = app.cells.len();
         app.open_effort();

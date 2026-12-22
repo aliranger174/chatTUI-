@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use app::App;
 use config::Config;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind},
+    event::{
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -25,6 +28,7 @@ use session::manager::SessionManager;
 use std::env;
 use std::io::{self, stdout};
 use tokio::time::Duration;
+use ui::selection::Selection;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -43,6 +47,7 @@ async fn main() -> Result<()> {
         if std::thread::current().id() == ui_thread {
             let _ = execute!(
                 stdout(),
+                event::DisableFocusChange,
                 event::DisableMouseCapture,
                 event::DisableBracketedPaste,
                 LeaveAlternateScreen
@@ -93,32 +98,42 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
     // Redraw only when something can have changed: after input, and every
     // tick while work or an animation is running (plus one tick after it
     // stops, to draw the final state). An idle app draws nothing.
+    let mut selection = Selection::default();
     let mut dirty = true;
     let mut was_animating = false;
     loop {
         app.receive_token().await;
         app.receive_models();
-        app.receive_clipboard().await;
+        dirty |= app.receive_clipboard().await;
         let animating = app.is_animating();
         if dirty || animating || was_animating {
-            terminal.draw(|frame| ui::render(frame, app))?;
+            terminal.draw(|frame| ui::render(frame, app, &mut selection))?;
             dirty = false;
         }
         was_animating = animating;
 
         if event::poll(Duration::from_millis(50))? {
             loop {
-                dirty = true;
                 match event::read()? {
-                    Event::Key(key) => {
+                    Event::Key(key) if should_handle(&key) => {
                         // Windows sends a Press *and* a Release event per keystroke; only the
                         // press may reach handle_key() or every key would act twice.
-                        if should_handle(&key) && !handle_key(app, key) {
+                        dirty = true;
+                        let cancelled = selection.cancel();
+                        if !(cancelled && key.code == KeyCode::Esc) && !handle_key(app, key) {
                             return Ok(());
                         }
                     }
-                    Event::Mouse(mouse) => handle_mouse(app, mouse),
-                    Event::Paste(text) => app.paste(&text),
+                    Event::Mouse(mouse) => dirty |= handle_mouse(app, &mut selection, mouse),
+                    Event::Paste(text) => {
+                        selection.cancel();
+                        app.paste(&text);
+                        dirty = true;
+                    }
+                    Event::Resize(..) | Event::FocusLost => {
+                        selection.cancel();
+                        dirty = true;
+                    }
                     _ => {}
                 }
                 if !event::poll(Duration::ZERO)? {
@@ -141,17 +156,32 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
     }
 }
 
-/// The mouse wheel scrolls the transcript. Overlays are keyboard-driven,
-/// so the wheel does nothing while one is open; other mouse events are
-/// ignored.
-fn handle_mouse(app: &mut App, mouse: MouseEvent) {
-    if app.overlay.is_some() {
-        return;
+/// Only redraw for events that change the visible transcript or selection.
+fn handle_mouse(app: &mut App, selection: &mut Selection, mouse: MouseEvent) -> bool {
+    if app.overlay.is_some() || app.awaiting_approval() {
+        return selection.cancel();
     }
+    let (x, y) = (mouse.column, mouse.row);
     match mouse.kind {
-        MouseEventKind::ScrollUp => app.scroll(MOUSE_SCROLL_LINES),
-        MouseEventKind::ScrollDown => app.scroll(-MOUSE_SCROLL_LINES),
-        _ => {}
+        MouseEventKind::Down(MouseButton::Left) => selection.start(x, y),
+        MouseEventKind::Drag(MouseButton::Left) => selection.drag(x, y),
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(text) = selection.finish(x, y) {
+                app.copy_selection(text);
+            }
+            true
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            selection.cancel();
+            let direction = if mouse.kind == MouseEventKind::ScrollUp {
+                1
+            } else {
+                -1
+            };
+            app.scroll(direction * MOUSE_SCROLL_LINES);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -190,10 +220,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Esc => {
             app.escape();
-            return true;
-        }
-        KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_tool_detail();
             return true;
         }
         KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -271,17 +297,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 KeyCode::Up => app.move_effort_selection(-1),
                 KeyCode::Down => app.move_effort_selection(1),
                 KeyCode::Enter => app.apply_selected_effort(),
-                _ => {}
-            }
-            return true;
-        }
-        Some(app::Overlay::ToolDetail { .. }) => {
-            match key.code {
-                KeyCode::Up => app.move_tool_detail_selection(-1),
-                KeyCode::Down => app.move_tool_detail_selection(1),
-                KeyCode::PageUp => app.move_tool_detail_selection(-(app::OVERLAY_ROWS as i32)),
-                KeyCode::PageDown => app.move_tool_detail_selection(app::OVERLAY_ROWS as i32),
-                KeyCode::Enter => app.overlay = None,
                 _ => {}
             }
             return true;
@@ -378,14 +393,23 @@ struct TerminalState {
     alternate: bool,
     paste: bool,
     mouse: bool,
+    focus: bool,
 }
 
 impl TerminalState {
     fn restore(&mut self) -> Result<()> {
         let mut first_error = None;
+        if self.focus {
+            if let Err(error) = execute!(stdout(), event::DisableFocusChange) {
+                first_error = Some(error);
+            }
+            self.focus = false;
+        }
         if self.mouse {
             if let Err(error) = execute!(stdout(), event::DisableMouseCapture) {
-                first_error = Some(error);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
             self.mouse = false;
         }
@@ -445,9 +469,11 @@ fn setup_terminal() -> Result<TerminalGuard> {
     state.paste = true;
     // Capture the mouse so the wheel scrolls the transcript. Without it many
     // terminals turn the wheel into Up/Down keys, which recall old prompts.
-    // Text selection then needs Shift+drag (Option+drag in iTerm2).
+    // Left-drag selects transcript text and copies it on release.
     execute!(stdout(), event::EnableMouseCapture)?;
     state.mouse = true;
+    execute!(stdout(), event::EnableFocusChange)?;
+    state.focus = true;
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     Ok(TerminalGuard { terminal, state })
 }
@@ -514,6 +540,18 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_t_is_ignored_while_plain_t_still_types() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        let t = KeyCode::Char('t');
+        assert!(handle_key(&mut app, KeyEvent::new(t, KeyModifiers::CONTROL)));
+        assert!(app.overlay.is_none());
+        assert!(app.cells.is_empty());
+        assert!(app.composer.is_empty());
+        assert!(handle_key(&mut app, key(t, KeyEventKind::Press)));
+        assert_eq!(app.composer, "t");
+    }
+
+    #[test]
     fn effort_picker_keys_select_and_apply() {
         let mut app = App::new(Config::default(), SessionManager::for_tests());
         app.open_effort();
@@ -540,16 +578,48 @@ mod tests {
     #[test]
     fn the_mouse_wheel_scrolls_the_transcript_but_not_an_open_overlay() {
         let mut app = App::new(Config::default(), SessionManager::for_tests());
-        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
-        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        let mut selection = Selection::default();
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
         assert_eq!(app.scroll_from_bottom, 2 * MOUSE_SCROLL_LINES as u16);
-        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown));
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollDown));
         assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
         // The wheel never moves the prompt-recall history.
         assert!(app.composer.is_empty());
 
         app.overlay = Some(app::Overlay::Shortcuts);
-        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
         assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
+    }
+
+    #[test]
+    fn wheel_and_popups_cancel_mouse_selection_and_plain_motion_is_idle() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        let mut selection = Selection::default();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        terminal
+            .draw(|f| ui::render(f, &app, &mut selection))
+            .unwrap();
+        let down = wheel(MouseEventKind::Down(MouseButton::Left));
+        let drag = MouseEvent {
+            column: 12,
+            row: 1,
+            ..wheel(MouseEventKind::Drag(MouseButton::Left))
+        };
+        assert!(!handle_mouse(
+            &mut app,
+            &mut selection,
+            wheel(MouseEventKind::Moved)
+        ));
+        assert!(handle_mouse(&mut app, &mut selection, down));
+        assert!(handle_mouse(&mut app, &mut selection, drag));
+        assert!(!handle_mouse(&mut app, &mut selection, drag));
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
+        assert_eq!(selection.finish(12, 1), None);
+        handle_mouse(&mut app, &mut selection, down);
+        app.open_history();
+        handle_mouse(&mut app, &mut selection, drag);
+        assert!(!handle_mouse(&mut app, &mut selection, down));
+        assert_eq!(selection.finish(12, 1), None);
     }
 }

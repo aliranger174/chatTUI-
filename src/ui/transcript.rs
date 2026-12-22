@@ -3,47 +3,33 @@
 //! until the user scrolls back.
 
 use crate::app::{App, Cell};
-use crate::ui::{markdown, theme, thinking};
+use crate::ui::{markdown, selection::Row, theme, thinking};
 use ratatui::prelude::*;
-use ratatui::widgets::Paragraph;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub(super) fn visible(area: Rect, app: &App) -> Vec<Row> {
     let width = area.width.max(20) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    lines.extend(theme::with_border(header_lines(
-        app,
-        width.saturating_sub(4),
-    )));
-    lines.push(Line::from(""));
+    let mut lines: Vec<Row> = Vec::new();
+    let header = header_lines(app, width.saturating_sub(4));
+    for line in theme::with_border(header) {
+        lines.push(if line.spans.len() == 1 {
+            Row::decoration(line)
+        } else {
+            Row::inset(line, 1, 1, false)
+        });
+    }
+    lines.push(Line::from("").into());
 
     // Pair tool results with the call that produced them so results can be
     // rendered compactly (a successful read needs no row at all).
     // The latest call seen with each id wins, as a result follows its call.
     let mut call_names: HashMap<&str, &str> = HashMap::new();
     for cell in &app.cells {
-        if let Cell::ToolCall { name, id, .. } = cell {
-            call_names.insert(id, name);
-        }
         let before = lines.len();
-        match cell {
-            Cell::ToolCall { name, args, id } => {
-                lines.extend(tool_call_lines(name, args, id, width));
-            }
-            Cell::ToolResult {
-                id,
-                content,
-                is_error,
-            } => {
-                let call_name = call_names.get(id.as_str()).copied();
-                lines.extend(tool_result_lines(id, content, *is_error, width, call_name));
-            }
-            _ => lines.extend(cell_lines(cell, width, app)),
-        }
+        lines.extend(cell_lines(cell, width, app, &mut call_names));
         if lines.len() > before {
-            lines.push(Line::from(""));
+            lines.push(Line::from("").into());
         }
     }
     let (reasoning, answer) = app.live_output();
@@ -57,19 +43,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             app.reasoning_secs,
             app.elapsed_ms(),
         ));
-        lines.push(Line::from(""));
+        lines.push(Line::from("").into());
     }
     if !answer.trim().is_empty() {
         lines.extend(markdown::render(answer, width));
-        lines.push(Line::from(""));
-    }
-
-    // Show pending tool calls during streaming
-    if !app.pending_tool_calls.is_empty() {
-        for tc in &app.pending_tool_calls {
-            lines.extend(tool_call_lines(&tc.name, &tc.arguments, &tc.id, width));
-            lines.push(Line::from(""));
-        }
+        lines.push(Line::from("").into());
     }
 
     // Hand only the visible rows to the widget. Its own scroll offset is a
@@ -80,8 +58,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .saturating_sub(app.scroll_from_bottom as usize)
         .max(height.min(lines.len()));
     lines.truncate(end);
-    lines.drain(..end.saturating_sub(height));
-    frame.render_widget(Paragraph::new(lines), area);
+    lines.split_off(end.saturating_sub(height))
 }
 
 /// The `>_< chatTUI (vX)` card shown at the top of every session.
@@ -106,10 +83,10 @@ fn header_lines(app: &App, max_inner: usize) -> Vec<Line<'static>> {
     }
     let mut model_line = vec![
         Span::styled("model: ", theme::dim()),
-        Span::styled(app.config.model.clone(), Style::new().fg(theme::ACCENT)),
+        Span::styled(app.model_label().to_owned(), Style::new().fg(theme::ACCENT)),
     ];
     let hint_w = "   /model to change".len();
-    if inner > "model: ".len() + app.config.model.len() + hint_w {
+    if !app.config.model.is_empty() && inner > "model: ".len() + app.config.model.len() + hint_w {
         model_line.push(Span::styled("   ", theme::dim()));
         model_line.push(Span::styled("/model", Style::new().fg(theme::ACCENT)));
         model_line.push(Span::styled(" to change", theme::dim()));
@@ -165,7 +142,7 @@ fn current_dir() -> String {
 /// One compact activity row per tool call. The full arguments stay in the
 /// model's history, but the transcript shows only what the user needs:
 /// `Read src/main.rs · lines 1-250`, `Edit src/app.js · +2 -1`, …
-fn tool_call_lines(name: &str, args: &str, id: &str, width: usize) -> Vec<Line<'static>> {
+fn tool_call_lines(name: &str, args: &str, id: &str, width: usize) -> Vec<Row> {
     let args_v = serde_json::from_str::<serde_json::Value>(args).ok();
     let path = args_v
         .as_ref()
@@ -185,15 +162,10 @@ fn tool_call_lines(name: &str, args: &str, id: &str, width: usize) -> Vec<Line<'
                 .map(|v| v as usize)
                 .unwrap_or(crate::sandbox::DEFAULT_READ_LIMIT)
                 .clamp(1, crate::sandbox::MAX_READ_LIMIT);
-            format!("Read {path} · lines {offset}-{}", offset + limit as u64 - 1)
-        }
-        "write_file" => {
-            let count = args_v
-                .as_ref()
-                .and_then(|v| v["content"].as_str())
-                .map(|c| c.lines().count())
-                .unwrap_or(0);
-            format!("Write {path} · {count} lines")
+            format!(
+                "Read {path} · lines {offset}-{}",
+                offset.saturating_add(limit as u64 - 1)
+            )
         }
         "edit_file" => {
             let added = args_v
@@ -221,15 +193,20 @@ fn tool_call_lines(name: &str, args: &str, id: &str, width: usize) -> Vec<Line<'
         }
         _ => name.to_string(),
     };
+    vec![tool_call_row(&summary, id, width)]
+}
+
+fn tool_call_row(summary: &str, id: &str, width: usize) -> Row {
     let header_style = Style::new().fg(Color::Yellow).bold();
-    vec![Line::from(vec![
+    Line::from(vec![
         Span::styled("🔧 ", header_style),
         Span::styled(
-            theme::clamp_text(&summary, width.saturating_sub(18).max(20)),
+            theme::clamp_text(summary, width.saturating_sub(18).max(20)),
             header_style,
         ),
         Span::styled(format!(" [{}]", short_id(id)), theme::dim()),
-    ])]
+    ])
+    .into()
 }
 
 /// First 12 characters of a tool-call id (char-safe, unlike a byte slice).
@@ -248,7 +225,7 @@ fn tool_result_lines(
     is_error: bool,
     width: usize,
     call_name: Option<&str>,
-) -> Vec<Line<'static>> {
+) -> Vec<Row> {
     if !is_error && call_name == Some("read_file") {
         return Vec::new();
     }
@@ -267,60 +244,109 @@ fn tool_result_lines(
             style,
         ),
         Span::styled(format!(" [{}]", short_id(id)), theme::dim()),
-    ])];
+    ])
+    .into()];
 
     // Errors stay a bit more verbose so they remain diagnosable.
     let keep: usize = if is_error { 4 } else { 1 };
     for line in content.lines().skip(1).take(keep.saturating_sub(1)) {
-        lines.extend(theme::wrap_styled(
-            vec![Span::styled(theme::clamp_text(line, 500), theme::dim())],
-            width,
-            Span::raw("  "),
-            Span::raw("  "),
+        lines.extend(Row::wrapped(
+            theme::wrap_styled(
+                vec![Span::styled(theme::clamp_text(line, 500), theme::dim())],
+                width,
+                Span::raw("  "),
+                Span::raw("  "),
+            ),
+            false,
         ));
     }
     if total > keep {
-        lines.push(Line::from(Span::styled(
-            format!("  … ({} more lines)", total - keep),
-            theme::dim(),
-        )));
+        lines.push(
+            Line::from(Span::styled(
+                format!("  … ({} more lines)", total - keep),
+                theme::dim(),
+            ))
+            .into(),
+        );
     }
     lines
 }
 
-fn cell_lines(cell: &Cell, width: usize, app: &App) -> Vec<Line<'static>> {
+fn cell_lines<'a>(
+    cell: &'a Cell,
+    width: usize,
+    app: &App,
+    call_names: &mut HashMap<&'a str, &'a str>,
+) -> Vec<Row> {
     match cell {
-        Cell::User(text) => theme::wrap_styled(
-            vec![Span::raw(theme::clamp_text(text, 2000))],
-            width,
-            theme::user_prefix(),
-            Span::raw("  "),
-        ),
+        Cell::User(text) => {
+            let mut rows = Vec::new();
+            for (i, line) in theme::clamp_text(text, 2000).split('\n').enumerate() {
+                let prefix = if i == 0 {
+                    theme::user_prefix()
+                } else {
+                    Span::raw("  ")
+                };
+                let wrapped = theme::wrap_styled(
+                    vec![Span::raw(line.replace('\t', "    "))],
+                    width,
+                    prefix,
+                    Span::raw("  "),
+                );
+                rows.extend(Row::wrapped(wrapped, false));
+            }
+            rows
+        }
         Cell::Assistant(text) => markdown::render(text, width),
         Cell::Reasoning(text, secs) => {
             thinking::render_segment(text, width, false, app.show_thinking, *secs, 0)
         }
         Cell::Error(text) => {
             let style = Style::new().fg(theme::ERROR_COLOR);
-            theme::wrap_styled(
-                vec![Span::styled(theme::clamp_text(text, 600), style)],
-                width,
-                Span::styled("⚠ ", style),
-                Span::styled("  ", style),
+            Row::wrapped(
+                theme::wrap_styled(
+                    vec![Span::styled(theme::clamp_text(text, 600), style)],
+                    width,
+                    Span::styled("⚠ ", style),
+                    Span::styled("  ", style),
+                ),
+                false,
             )
+            .collect()
         }
-        Cell::Notice(text) => theme::wrap_styled(
-            vec![Span::raw(theme::clamp_text(text, 400))],
-            width,
-            Span::styled("• ", Style::new().fg(theme::ACCENT)),
-            Span::raw("  "),
-        ),
-        Cell::ToolCall { name, args, id } => tool_call_lines(name, args, id, width),
+        Cell::Notice(text) => Row::wrapped(
+            theme::wrap_styled(
+                vec![Span::raw(theme::clamp_text(text, 400))],
+                width,
+                Span::styled("• ", Style::new().fg(theme::ACCENT)),
+                Span::raw("  "),
+            ),
+            false,
+        )
+        .collect(),
+        Cell::ToolCall { name, args, id } => {
+            call_names.insert(id, name);
+            tool_call_lines(name, args, id, width)
+        }
+        Cell::Write { path, lines, id } => {
+            call_names.insert(id, "write_file");
+            vec![tool_call_row(
+                &format!("Write {path} · {lines} lines"),
+                id,
+                width,
+            )]
+        }
         Cell::ToolResult {
             id,
             content,
             is_error,
-        } => tool_result_lines(id, content, *is_error, width, None),
+        } => tool_result_lines(
+            id,
+            content,
+            *is_error,
+            width,
+            call_names.get(id.as_str()).copied(),
+        ),
     }
 }
 
@@ -334,9 +360,23 @@ mod tests {
     fn screen(app: &App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), app))
+            .draw(|frame| {
+                let area = frame.area();
+                crate::ui::selection::Selection::default()
+                    .render(frame, area, || visible(area, app));
+            })
             .unwrap();
         terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn maximum_read_offset_does_not_overflow_the_display_range() {
+        let args = serde_json::json!({"path":"x", "offset":u64::MAX, "limit":2});
+        let rows = tool_call_lines("read_file", &args.to_string(), "r", 100);
+        assert!(rows[0]
+            .line
+            .to_string()
+            .contains(&format!("{}-{}", u64::MAX, u64::MAX)));
     }
 
     #[test]

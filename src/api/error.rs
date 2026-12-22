@@ -14,6 +14,17 @@ impl std::fmt::Display for ContextLimitError {
 }
 impl std::error::Error for ContextLimitError {}
 
+/// A failed tool round that the model can correct on the next turn.
+#[derive(Debug)]
+pub struct TruncatedTools(pub Vec<(String, String)>);
+
+impl std::fmt::Display for TruncatedTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tool calls were truncated and none ran")
+    }
+}
+impl std::error::Error for TruncatedTools {}
+
 /// Decide how the orchestrator should react to a failed chat attempt.
 ///
 /// - [`Failure::Transient`] — the same model may answer fine if asked again:
@@ -28,6 +39,19 @@ impl std::error::Error for ContextLimitError {}
 /// stream and only the error text is known.
 pub(crate) fn classify_failure(status: u16, body: &str) -> Failure {
     let lower = body.to_ascii_lowercase();
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let error = parsed.get("error").unwrap_or(&parsed);
+    let kind = error["type"].as_str().unwrap_or_default();
+    if kind == "insufficient_quota" || error["code"] == "insufficient_quota" {
+        return Failure::Fatal(
+            "the API quota is exhausted — check your usage and billing limits".into(),
+        );
+    }
+    if status == 403 || kind == "permission_error" {
+        return Failure::Fatal(
+            "the API denied access — check your model and project permissions".into(),
+        );
+    }
 
     // Wrong credentials are fatal no matter which model is asked — and
     // retrying the same one is pointless.
@@ -43,12 +67,9 @@ pub(crate) fn classify_failure(status: u16, body: &str) -> Failure {
         "not authenticated",
         "forbidden",
     ];
-    if AUTH.iter().any(|phrase| lower.contains(phrase)) {
-        return Failure::Fatal(compact_failure(
-            "the API rejected the credentials",
-            status,
-            body,
-        ));
+    if status == 401 || AUTH.iter().any(|phrase| lower.contains(phrase)) {
+        // Error messages can include the supplied key.
+        return Failure::Fatal("the API rejected the credentials — check your API key".into());
     }
 
     // Server-side and transport trouble on a real HTTP status: timeouts,
@@ -100,7 +121,9 @@ pub(crate) fn classify_failure(status: u16, body: &str) -> Failure {
         "rate limit",
         "too many requests",
     ];
-    if BUSY.iter().any(|phrase| lower.contains(phrase)) {
+    if matches!(kind, "api_error" | "rate_limit_error" | "overloaded_error")
+        || BUSY.iter().any(|phrase| lower.contains(phrase))
+    {
         return Failure::Transient(compact_failure("the model is busy", status, body));
     }
 
@@ -233,6 +256,37 @@ mod tests {
             classify_failure(0, "unknown Explosion"),
             Failure::Fatal(_)
         ));
+    }
+
+    #[test]
+    fn structured_errors_and_permanent_statuses_take_precedence_over_retry_hints() {
+        for (status, body) in [
+            (401, "key expired, try again"),
+            (403, "access denied, try again later"),
+            (
+                429,
+                r#"{"error":{"code":"insufficient_quota","message":"billing limit"}}"#,
+            ),
+            (
+                0,
+                r#"{"error":{"type":"permission_error","message":"try again"}}"#,
+            ),
+        ] {
+            assert!(
+                matches!(classify_failure(status, body), Failure::Fatal(_)),
+                "{status} {body}"
+            );
+        }
+        for kind in ["api_error", "rate_limit_error", "overloaded_error"] {
+            let body = serde_json::json!({"error":{"type":kind,"message":"unavailable"}});
+            assert!(
+                matches!(
+                    classify_failure(0, &body.to_string()),
+                    Failure::Transient(_)
+                ),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
