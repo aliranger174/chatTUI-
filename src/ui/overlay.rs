@@ -2,11 +2,13 @@
 //! conversation-history picker (`ctrl+h` / `/history`). Both are dim rounded
 //! cards centered over the interface — as is the tool-approval prompt.
 
-use crate::api::types::ToolCall;
 use crate::app::{App, Overlay};
-use crate::ui::theme;
+use crate::sandbox::permissions::PermissionMode;
+use crate::sandbox::Review;
+use crate::ui::theme::{self, hidden, reveal_hidden};
 use ratatui::prelude::*;
 use ratatui::widgets::{Clear, Paragraph};
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, overlay: Overlay) {
@@ -17,6 +19,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, overlay: Overlay) {
         Overlay::Models { selected } => models(frame, area, app, selected),
         Overlay::Providers { selected } => providers(frame, area, app, selected),
         Overlay::Effort { selected } => effort(frame, area, app, selected),
+        Overlay::Permissions { selected } => permissions(frame, area, app, selected),
     }
 }
 
@@ -40,19 +43,36 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
         "Keyboard shortcuts",
         Style::new().bold(),
     ))];
-    lines.push(Line::from(""));
-    for (key, desc) in rows {
-        lines.push(Line::from(vec![
-            Span::raw(format!("{key:<key_w$}  ")),
-            Span::styled(desc, theme::dim()),
-        ]));
+    // Keep the approval keys and all commands in view on an 80x24 terminal.
+    let compact = usize::from(area.height) < rows.len() + crate::app::SLASH_COMMANDS.len() + 8;
+    if compact {
+        for line in [
+            "enter send · alt+enter newline · esc close or interrupt · ctrl+c ×2 quit",
+            "ctrl+h history · ctrl+g copy code · ctrl+r reasoning · left drag copy",
+            "pgup / pgdn / wheel scroll · ↑ ↓ prompt history · ctrl+← → move by word",
+        ] {
+            lines.push(Line::styled(line, theme::dim()));
+        }
+    } else {
+        lines.push(Line::from(""));
+        for (key, desc) in rows {
+            lines.push(Line::from(vec![
+                Span::raw(format!("{key:<key_w$}  ")),
+                Span::styled(desc, theme::dim()),
+            ]));
+        }
     }
+    lines.push(Line::from(
+        "y once · n deny · f allow edits to this file for this chat · Tab page",
+    ));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "Slash commands",
         Style::new().bold(),
     )));
-    lines.push(Line::from(""));
+    if !compact {
+        lines.push(Line::from(""));
+    }
     for command in crate::app::SLASH_COMMANDS {
         lines.push(Line::from(vec![
             Span::styled(
@@ -65,110 +85,260 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
     render_card(frame, area, lines);
 }
 
-/// The most wrapped rows of a shell command the approval card shows.
-const APPROVAL_COMMAND_ROWS: usize = 16;
-
-/// Show the pending tool call and the keys that approve, deny or interrupt it.
-pub fn approval(frame: &mut Frame, area: Rect, call: &ToolCall, page: usize) {
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Approve this tool call?", Style::new().bold()),
-            Span::styled("   y approve · n deny · esc interrupt", theme::dim()),
-        ]),
-        Line::from(""),
-    ];
-    // The border takes four columns. Vertically the card spends six rows on
-    // everything but the command (border, title, heading, "more rows" note),
-    // so a command that does not fit is cut with a note instead of being
-    // silently clipped by the screen edge.
-    let width = (area.width as usize).saturating_sub(4).clamp(8, 100);
-    let rows = (area.height as usize)
-        .saturating_sub(6)
-        .clamp(1, APPROVAL_COMMAND_ROWS);
-    lines.extend(approval_lines(call, width, rows, page));
-    render_card(frame, area, lines);
+pub fn review_fits(area: Rect) -> bool {
+    area.width >= 16 && area.height >= 3
 }
 
-/// The body of the approval card. A shell command is shown wrapped, up to
-/// `max_rows` rows and with a note when more follow, because it is exactly
-/// what the user is being asked to allow. File changes show the path and line counts.
-fn approval_lines(
-    call: &ToolCall,
-    width: usize,
-    max_rows: usize,
-    page: usize,
-) -> Vec<Line<'static>> {
-    let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
-    let text = |key: &str| reveal_hidden(args[key].as_str().unwrap_or("?"));
-    let count = |key: &str| args[key].as_str().map(|s| s.lines().count()).unwrap_or(0);
-    let header_style = Style::new().fg(Color::Yellow).bold();
-    let header = |title: String| Line::from(Span::styled(format!("🔧 {title}"), header_style));
-    match call.name.as_str() {
-        "bash" | "web_search" | "fetch_url" => {
-            let (action, value, prefix) = if call.name == "bash" {
-                ("Run shell command", text("command"), "$ ")
-            } else {
-                let Ok(request) = crate::tools::web::WebRequest::parse(&call.name, &call.arguments)
-                else {
-                    return vec![header("Invalid web request".into())];
-                };
-                (request.action(), reveal_hidden(request.argument()), "→ ")
-            };
-            // Wrap row by row: the wrapper itself would flatten line breaks.
-            let mut rows: Vec<Line<'static>> = Vec::new();
-            for row in value.lines() {
-                // Keep every cell of a disclosed URL/query on screen, even a
-                // single long, unspaced word made of double-width graphemes.
-                let spans = if call.name == "bash" {
-                    vec![Span::raw(row.to_string())]
-                } else {
-                    row.graphemes(true)
-                        .map(|g| Span::raw(g.to_owned()))
-                        .collect()
-                };
-                rows.extend(theme::wrap_styled(
-                    spans,
-                    width,
-                    Span::styled(prefix, Style::new().fg(theme::ACCENT).bold()),
-                    Span::raw("  "),
-                ));
-            }
-            if rows.len() > max_rows {
-                let pages = rows.len().div_ceil(max_rows);
-                let page = page % pages;
-                let total = rows.len();
-                rows = rows
-                    .into_iter()
-                    .skip(page * max_rows)
-                    .take(max_rows)
-                    .collect();
-                let hidden = total - rows.len();
-                rows.push(Line::styled(
-                    format!(
-                        "Tab: page {}/{} · {hidden} more rows not shown",
-                        page + 1,
-                        pages
-                    ),
-                    theme::dim(),
-                ));
-            }
-            let mut lines = vec![header(action.to_string())];
-            lines.extend(rows);
-            lines
-        }
-        "write_file" => vec![header(format!(
-            "Write {} · {} lines",
-            text("path"),
-            count("content")
-        ))],
-        "edit_file" => vec![header(format!(
-            "Edit {} · +{} -{}",
-            text("path"),
-            count("new_string"),
-            count("old_string")
-        ))],
-        other => vec![header(other.to_string())],
+/// Render the same reviewed action that will be checked again at execution.
+pub fn approval(frame: &mut Frame, area: Rect, review: &Review, page: usize) {
+    let compact = area.width < 40 || area.height < 8;
+    let width = usize::from(area.width)
+        .saturating_sub(if compact { 0 } else { 4 })
+        .min(100);
+    let height = usize::from(area.height).saturating_sub(if compact { 0 } else { 2 });
+    if !review_fits(area) {
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new("Resize to review"), area);
+        return;
     }
+    let lines = approval_lines(review, width, height, page);
+    if compact {
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines), area);
+    } else {
+        render_card(frame, area, lines);
+    }
+}
+
+fn approval_lines(
+    review: &Review,
+    width: usize,
+    height: usize,
+    mut page: usize,
+) -> Vec<Line<'static>> {
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut warn = |message: &'static str| {
+        warnings.extend(theme::wrap_styled(
+            vec![Span::raw(message)],
+            width,
+            Span::styled("! ", Style::new().fg(Color::Yellow).bold()),
+            Span::raw("  "),
+        ));
+    };
+    let hunk;
+    let mut heading_color = Color::Yellow;
+    let (title, short) = match review {
+        Review::File {
+            path,
+            before,
+            after,
+            edit,
+        } => {
+            fields.push(("File ", path));
+            let (line, removed, added) =
+                changed_lines(before.as_deref().unwrap_or_default(), after);
+            if removed.is_empty() && added.is_empty() {
+                fields.push((
+                    "",
+                    if before.is_some() {
+                        "No content changes"
+                    } else {
+                        "Empty file"
+                    },
+                ));
+            } else {
+                hunk = format!("@@ line {line} @@");
+                fields.extend([("", hunk.as_str()), ("- ", removed), ("+ ", added)]);
+            }
+            if *edit {
+                ("Edit this file?", "Edit file?")
+            } else if before.is_some() {
+                ("Replace this file?", "Replace?")
+            } else {
+                ("Create this file?", "Create?")
+            }
+        }
+        Review::Shell {
+            command,
+            cwd,
+            reason,
+            full_access,
+        } => {
+            let heading = if *full_access {
+                heading_color = theme::ERROR_COLOR;
+                warn("Unrestricted shell. It can read and change your files and use the network.");
+                ("Full Access for one command?", "Full Access?")
+            } else {
+                warn("The command and its child processes can change workspace files.");
+                if reason.is_some() {
+                    ("Allow network access for this command?", "Network access?")
+                } else {
+                    ("Run this command offline?", "Run offline?")
+                }
+            };
+            fields.push(("In ", cwd));
+            fields.push(("$ ", command));
+            if let Some(reason) = reason {
+                warn(if *full_access {
+                    "The command and its child processes can contact any host."
+                } else {
+                    "They can contact any host."
+                });
+                fields.push(("", "Model reason (untrusted)"));
+                fields.push(("> ", reason));
+            }
+            heading
+        }
+        Review::Web {
+            recipient,
+            argument,
+            search,
+        } => {
+            fields.push(("To ", recipient));
+            fields.push(("→ ", argument));
+            if *search {
+                ("Send this search query?", "Search web?")
+            } else {
+                ("Fetch this URL?", "Fetch URL?")
+            }
+        }
+    };
+    let grant = matches!(review, Review::File { edit: true, .. });
+    let mut lines = vec![Line::from(Span::styled(
+        if title.len() <= width { title } else { short },
+        Style::new().fg(heading_color).bold(),
+    ))];
+    // Reserve room for keys and a page hint. Stop after one row of lookahead,
+    // so opening a large replacement doesn't lay out the entire file.
+    let limit = height.saturating_sub(3 + usize::from(grant)).clamp(1, 16);
+    let rows = || {
+        warnings
+            .iter()
+            .cloned()
+            .chain(
+                fields
+                    .iter()
+                    .flat_map(|&(label, text)| review_rows(label, text, width)),
+            )
+            .peekable()
+    };
+    let mut body = rows();
+    let skipped = body.by_ref().take(page.saturating_mul(limit)).count();
+    if body.peek().is_none() {
+        page %= skipped.div_ceil(limit).max(1);
+        body = rows();
+        body.by_ref().take(page * limit).count();
+    }
+    lines.extend(body.by_ref().take(limit));
+    let more = body.peek().is_some();
+    if (more || page > 0) && height >= 4 + usize::from(grant) {
+        let hint = if more { "next" } else { "first" };
+        let label = if width >= 20 { "page " } else { "" };
+        lines.push(Line::from(Span::styled(
+            format!("Tab {hint} · {label}{}", page + 1),
+            theme::dim(),
+        )));
+    }
+    if grant && height >= 4 {
+        lines.push(Line::from(Span::styled(
+            match width {
+                42.. => "[f] Allow edits to this file for this chat",
+                25.. => "[f] Edit file this chat",
+                _ => "f file for chat",
+            },
+            Style::new().fg(theme::ACCENT),
+        )));
+    }
+    let keys = match width {
+        _ if grant && height == 3 => "y n f Tab Esc",
+        _ if height < 4 + usize::from(grant) => "y n Tab Esc",
+        41.. => "[y] Allow once  [n] Deny  [Esc] Interrupt",
+        24.. => "y once  n deny  Esc stop",
+        _ => "y n Tab Esc",
+    };
+    lines.push(Line::from(Span::styled(keys, Style::new().bold())));
+    lines
+}
+
+/// One contiguous hunk, with unchanged lines trimmed at both ends. Include
+/// line endings when comparing so even a missing final newline is visible.
+fn changed_lines<'a>(mut old: &'a str, mut new: &'a str) -> (usize, &'a str, &'a str) {
+    let mut first = 1;
+    for (a, b) in old.split_inclusive('\n').zip(new.split_inclusive('\n')) {
+        if a != b {
+            break;
+        }
+        first += 1;
+        old = &old[a.len()..];
+        new = &new[b.len()..];
+    }
+    for (a, b) in old
+        .split_inclusive('\n')
+        .rev()
+        .zip(new.split_inclusive('\n').rev())
+    {
+        if a != b {
+            break;
+        }
+        old = &old[..old.len() - a.len()];
+        new = &new[..new.len() - b.len()];
+    }
+    (first, old, new)
+}
+
+/// Hard-wrap by grapheme without tokenizing, trimming or collapsing spaces.
+/// Underlined escapes distinguish real control characters from literal text.
+fn review_rows<'a>(
+    label: &'static str,
+    text: &'a str,
+    width: usize,
+) -> impl Iterator<Item = Line<'static>> + 'a {
+    // A single grapheme may contain many invisible Unicode tags. Wrap each
+    // escape separately so even such a sequence can be reviewed in full.
+    let mut input = text
+        .graphemes(true)
+        .flat_map(|cluster| cluster.split_inclusive(hidden))
+        .peekable();
+    let mut start = true;
+    let color = match label {
+        "+ " => Color::Green,
+        "- " => Color::Red,
+        _ => theme::ACCENT,
+    };
+    std::iter::from_fn(move || {
+        input.peek()?;
+        let prefix = if start || matches!(label, "+ " | "- " | "> ") {
+            label
+        } else {
+            "  "
+        };
+        let mut spans = vec![Span::styled(prefix, Style::new().fg(color).bold())];
+        let mut used = theme::cell_width(prefix);
+        let mut buffer = String::new();
+        while let Some(&grapheme) = input.peek() {
+            let piece = reveal_hidden(grapheme);
+            let cells = unicode_width::UnicodeWidthStr::width(piece.as_ref());
+            if used + cells > width && (!buffer.is_empty() || spans.len() > 1) {
+                break;
+            }
+            used += cells;
+            match piece {
+                Cow::Borrowed(raw) => buffer.push_str(raw),
+                Cow::Owned(escape) => {
+                    spans.push(Span::raw(std::mem::take(&mut buffer)));
+                    spans.push(Span::styled(escape, Style::new().underlined()));
+                }
+            }
+            input.next();
+            start = grapheme.ends_with('\n');
+            if start {
+                break;
+            }
+        }
+        spans.push(Span::raw(buffer));
+        Some(Line::from(spans))
+    })
 }
 
 fn history(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
@@ -420,6 +590,49 @@ fn effort(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
     render_card(frame, area, lines);
 }
 
+fn permissions(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
+    let width = usize::from(area.width.saturating_sub(4));
+    let hint = if width >= 49 {
+        "   ↑↓ select · enter apply · esc close"
+    } else {
+        "   ↑↓ · enter · esc"
+    };
+    let header = Line::from(vec![
+        Span::styled("Permissions", Style::new().bold()),
+        Span::styled(hint, theme::dim()),
+    ]);
+    let width = width.min(theme::line_width(&header));
+    let mut lines = vec![header, Line::from("")];
+    for (index, mode) in PermissionMode::ALL.into_iter().enumerate() {
+        let (marker, style) = if index == selected {
+            ("> ", Style::new().bold().bg(theme::SELECT_BG))
+        } else {
+            ("  ", Style::new())
+        };
+        let mut row = vec![Span::styled(format!("{marker}{:<9}", mode.label()), style)];
+        if mode == app.sandbox.config.permission_mode {
+            row.push(Span::styled("  · active", theme::dim()));
+        }
+        lines.push(Line::from(row));
+    }
+    // Reserve the tallest preview so moving the cursor never shifts the list.
+    let mut previews = PermissionMode::ALL.map(|mode| {
+        theme::wrap_styled(
+            vec![Span::styled(mode.description(), theme::dim())],
+            width,
+            Span::raw(""),
+            Span::raw(""),
+        )
+    });
+    let rows = previews.iter().map(Vec::len).max().unwrap_or(0);
+    if let Some(preview) = previews.get_mut(selected) {
+        lines.push(Line::from(""));
+        preview.resize_with(rows, Line::default);
+        lines.append(preview);
+    }
+    render_card(frame, area, lines);
+}
+
 /// Maximum preview width in the code list, in terminal cells.
 const PREVIEW_WIDTH: usize = 48;
 
@@ -445,32 +658,6 @@ fn preview_text(code: &str) -> String {
         }
         out.push_str(shown);
         used += width;
-    }
-    out
-}
-
-/// Make characters that are invisible or reorder text visible as `\u{…}`,
-/// so the approval card shows what will actually run. Tabs become `\t`.
-/// ZWNJ and ZWJ stay: Persian, Arabic and emoji text needs them, and they
-/// cannot reorder or hide other characters.
-fn reveal_hidden(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let hidden = matches!(
-            ch,
-            '\u{200B}' | '\u{200E}' | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}'
-                | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
-        );
-        match ch {
-            '\t' => out.push_str("\\t"),
-            _ if hidden => out.push_str(&format!("\\u{{{:X}}}", ch as u32)),
-            _ => out.push(ch),
-        }
     }
     out
 }
@@ -520,6 +707,38 @@ mod tests {
     use crate::config::Config;
     use crate::session::manager::SessionManager;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn standard_terminal_help_keeps_the_approval_keys_and_sandbox_commands_visible() {
+        for height in [24, 42] {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal
+                .draw(|frame| shortcuts(frame, frame.area()))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            for part in [
+                "y once",
+                "n deny",
+                "f allow edits to this file for this chat",
+                "Tab page",
+                "/sandbox",
+                "/permissions",
+                "read-only | ask | auto",
+                "/network",
+                "ask | off",
+                "/web",
+                "/quit",
+            ] {
+                assert!(text.contains(part), "missing {part} at height {height}");
+            }
+        }
+    }
 
     #[test]
     fn models_card_renders_in_every_state() {
@@ -605,6 +824,54 @@ mod tests {
     }
 
     #[test]
+    fn permissions_card_keeps_the_active_mode_and_layout_while_previewing() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.composer = "/permissions".into();
+        app.submit();
+        for (width, height) in [(80, 24), (36, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut title = None;
+            for (selection, detail) in [
+                ("> Ask First", "Review"),
+                ("> Auto", "offline"),
+                ("> Read Only", "Read and list"),
+            ] {
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
+                    .unwrap();
+                let screen: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                for part in [
+                    "Ask First  · active",
+                    "Read Only",
+                    "Auto",
+                    "enter",
+                    "esc",
+                    selection,
+                    detail,
+                ] {
+                    assert!(
+                        screen.contains(part),
+                        "missing {part} at width {width}: {screen}"
+                    );
+                }
+                let position = screen.split_once("Permissions").unwrap().0.chars().count();
+                assert_eq!(
+                    *title.get_or_insert(position),
+                    position,
+                    "picker moved at width {width}"
+                );
+                app.move_permission_selection(1);
+            }
+        }
+    }
+
+    #[test]
     fn effort_card_shows_all_choices_and_the_active_level() {
         let config = Config {
             reasoning_effort: crate::api::types::ReasoningEffort::High,
@@ -631,144 +898,270 @@ mod tests {
         assert!(screen.contains("· active"), "{screen}");
     }
 
-    /// The text of each row, without styling.
-    fn plain(lines: Vec<Line<'static>>) -> Vec<String> {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
+    #[test]
+    fn a_resize_notice_cannot_authorize_a_call() {
+        let review = Review::Shell {
+            command: "echo ok".into(),
+            cwd: "/tmp/test".into(),
+            reason: None,
+            full_access: false,
+        };
+        for (width, height) in [(15, 8), (35, 2), (16, 3)] {
+            let area = Rect::new(0, 0, width, height);
+            let screen = shown(&review, width, height, 0);
+            assert_eq!(review_fits(area), screen.contains("Run offline?"));
+            assert_ne!(review_fits(area), screen.contains("Resize"));
+        }
+    }
+
+    fn shown(review: &Review, width: u16, height: u16, page: usize) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| approval(frame, frame.area(), review, page))
+            .unwrap();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                     .collect::<String>()
             })
-            .collect()
-    }
-
-    #[test]
-    fn approval_card_shows_the_command_wrapped_with_its_line_breaks() {
-        let call = ToolCall::new(
-            "c1",
-            "bash",
-            r#"{"command":"echo alpha beta gamma delta\nrm -rf build && echo finished"}"#,
-        );
-        let rows = plain(approval_lines(&call, 24, APPROVAL_COMMAND_ROWS, 0));
-        let shown = rows.join("\n");
-        // Every word of the command is on screen: nothing is cut off.
-        for word in ["echo", "alpha", "delta", "rm", "-rf", "build", "finished"] {
-            assert!(shown.contains(word), "{word} missing from:\n{shown}");
-        }
-        // A line break in the command stays a line break.
-        assert!(rows.iter().any(|row| row.starts_with("$ rm")), "{shown}");
-        assert!(
-            rows.iter().all(|row| theme::cell_width(row) <= 24),
-            "{shown}"
-        );
-    }
-
-    #[test]
-    fn approval_card_says_so_when_a_long_command_is_cut_short() {
-        let command = (1..=30)
-            .map(|n| format!("echo line{n}"))
             .collect::<Vec<_>>()
-            .join("\n");
-        let args = serde_json::json!({ "command": command }).to_string();
-        let call = ToolCall::new("c1", "bash", args);
+            .join("\n")
+    }
 
-        let shown = plain(approval_lines(&call, 40, 5, 0)).join("\n");
-        assert!(shown.contains("echo line5"), "{shown}");
-        assert!(!shown.contains("echo line6"), "{shown}");
-        assert!(shown.contains("25 more rows not shown"), "{shown}");
-
-        // Room for everything: no note.
-        let shown = plain(approval_lines(&call, 40, 40, 0)).join("\n");
+    #[test]
+    fn approval_shows_the_actual_diff_and_scopes_file_grants_to_edits() {
+        for (edit, title) in [(true, "Edit this file?"), (false, "Replace this file?")] {
+            let review = Review::File {
+                path: "src/main.rs".into(),
+                before: Some("unchanged\nlet x = 1;\r\nsame\n".into()),
+                after: "unchanged\nlet x = 2;\nsame\n".into(),
+                edit,
+            };
+            let text = shown(&review, 80, 24, 0);
+            for part in [
+                title,
+                "src/main.rs",
+                "line 2",
+                r"- let x = 1;\r\n",
+                r"+ let x = 2;\n",
+            ] {
+                assert!(text.contains(part), "{part} missing from {text}");
+            }
+            assert!(!text.contains("unchanged"));
+            assert_eq!(
+                text.contains("[f] Allow edits to this file for this chat"),
+                edit
+            );
+            for key in ["[y] Allow once", "[n] Deny", "[Esc] Interrupt"] {
+                assert!(text.contains(key), "{text}");
+            }
+        }
+        let create = Review::File {
+            path: "src/new\u{202e}.rs".into(),
+            before: None,
+            after: "a\nb".into(),
+            edit: false,
+        };
+        let text = shown(&create, 80, 24, 0);
         assert!(
-            shown.contains("echo line30") && !shown.contains("more rows"),
-            "{shown}"
+            text.contains("Create this file?") && text.contains(r"src/new\u{202E}.rs"),
+            "{text}"
         );
+        assert!(text.contains(r"+ a\n") && text.contains("+ b") && !text.contains(r"+ b\n"));
+        assert!(!text.contains("[f]"));
+    }
+
+    #[test]
+    fn approval_diff_preserves_newlines_and_empty_changes() {
+        for (old, new, expected) in [
+            ("a", "a\n", r"+ a\n"),
+            ("a\n", "a", r"- a\n"),
+            ("a\nb\n", "a\n\nb\n", r"+ \n"),
+            ("a\nb\n", "b\n", r"- a\n"),
+            ("x", "x", "No content changes"),
+        ] {
+            let review = Review::File {
+                path: "a.rs".into(),
+                before: Some(old.into()),
+                after: new.into(),
+                edit: false,
+            };
+            let text = shown(&review, 80, 24, 0);
+            assert!(text.contains(expected), "{expected} missing from {text}");
+        }
+    }
+
+    #[test]
+    fn shell_card_keeps_the_command_directory_and_actual_scope_distinct() {
+        for (network, full_access, title) in [
+            (false, false, "Run this command offline?"),
+            (true, false, "Allow network access for this command?"),
+            (true, true, "Full Access for one command?"),
+        ] {
+            let review = Review::Shell {
+                command: "echo  hello\n  echo\tthere".into(),
+                cwd: "/tmp/work dir".into(),
+                reason: network.then(|| "fetch\x1b[2J docs".into()),
+                full_access,
+            };
+            let text = shown(&review, 90, 24, 0);
+            for part in [
+                title,
+                "/tmp/work dir",
+                r"$ echo  hello\n",
+                r"$   echo\tthere",
+                "child processes",
+            ] {
+                assert!(text.contains(part), "{part} missing from {text}");
+            }
+            assert_eq!(text.contains("any host"), network, "{text}");
+            assert_eq!(text.contains("untrusted"), network);
+            assert_eq!(text.contains(r"fetch\u{1B}[2J docs"), network);
+            assert_eq!(text.contains("your files"), full_access);
+            assert_eq!(text.contains("workspace files"), !full_access);
+            assert!(!text.contains("[f]") && !text.contains('\x1b'));
+        }
+    }
+
+    #[test]
+    fn a_long_model_reason_cannot_push_a_short_command_off_the_first_page() {
+        let review = Review::Shell {
+            command: "ls".into(),
+            cwd: "/project".into(),
+            reason: Some("x".repeat(240)),
+            full_access: false,
+        };
+        let first = shown(&review, 60, 10, 0);
+        assert!(
+            first.contains("$ ls") && first.contains("any host"),
+            "{first}"
+        );
+        let next = shown(&review, 60, 10, 1);
+        assert!(
+            next.contains("untrusted") && next.contains("> xxxxx"),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn full_access_warning_stays_prominent_on_a_bordered_card() {
+        let review = Review::Shell {
+            command: "ls".into(),
+            cwd: "/project".into(),
+            reason: Some("model text".into()),
+            full_access: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal
+            .draw(|frame| approval(frame, frame.area(), &review, 0))
+            .unwrap();
+        let heading = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "F")
+            .unwrap();
+        assert!(heading.modifier.contains(Modifier::BOLD));
+        assert_eq!(heading.fg, theme::ERROR_COLOR);
     }
 
     #[test]
     fn web_approval_discloses_the_recipient_and_pages_the_entire_argument() {
-        let args =
-            serde_json::json!({"url": format!("https://docs.rs/{}?private=last", "a".repeat(90))});
-        let call = ToolCall::new("w1", "fetch_url", args.to_string());
-        let first = plain(approval_lines(&call, 40, 2, 0)).join("\n");
-        let second = plain(approval_lines(&call, 40, 2, 1)).join("\n");
-        assert!(
-            first.contains("Fetch public URL")
-                && first.contains("https://docs.rs/")
-                && first.contains("Tab: page")
-        );
-        assert!(second.contains("last"));
-        let call = ToolCall::new("w2", "web_search", r#"{"query":"Rust number types"}"#);
-        let rows = plain(approval_lines(&call, 80, 8, 0)).join("\n");
-        assert!(rows.contains("www.bing.com") && rows.contains("Rust number types"));
-    }
-
-    #[test]
-    fn approval_card_summarizes_file_changes_and_renders_everywhere() {
-        let write = ToolCall::new("c1", "write_file", r#"{"path":"a.txt","content":"x\ny"}"#);
-        let text = plain(approval_lines(&write, 40, 16, 0)).join("\n");
-        assert!(
-            text.contains("Write a.txt") && text.contains("2 lines"),
-            "{text}"
-        );
-        let edit = ToolCall::new(
-            "c1",
-            "edit_file",
-            r#"{"path":"a.txt","old_string":"a","new_string":"b\nc"}"#,
-        );
-        let text = plain(approval_lines(&edit, 40, 16, 0)).join("\n");
-        assert!(
-            text.contains("Edit a.txt") && text.contains("+2 -1"),
-            "{text}"
-        );
-
-        let draw = |terminal: &mut Terminal<TestBackend>, call: &ToolCall| {
-            terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    approval(frame, area, call, 0);
-                })
-                .unwrap();
-        };
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        for (name, args) in [
-            ("bash", r#"{"command":"cargo test"}"#),
-            ("write_file", r#"{"path":"a.txt","content":"x\ny"}"#),
+        for (recipient, argument, search) in [
             (
-                "edit_file",
-                r#"{"path":"a.txt","old_string":"a","new_string":"b\nc"}"#,
+                "docs.rs",
+                format!("https://docs.rs/{}?last", "a".repeat(80)),
+                false,
             ),
-            ("mystery", "{}"),
-            ("bash", "not json"),
+            ("www.bing.com", format!("{}last", "漢".repeat(40)), true),
         ] {
-            draw(&mut terminal, &ToolCall::new("c1", name, args));
-        }
-        // Tiny terminals must not panic either.
-        let long = serde_json::json!({ "command": "echo hello world ".repeat(40) }).to_string();
-        for (width, height) in [(10, 3), (30, 8), (200, 60)] {
-            let mut tiny = Terminal::new(TestBackend::new(width, height)).unwrap();
-            draw(&mut tiny, &ToolCall::new("c1", "bash", long.clone()));
+            let review = Review::Web {
+                recipient: recipient.into(),
+                argument,
+                search,
+            };
+            let first = shown(&review, 32, 6, 0);
+            let second = shown(&review, 32, 6, 1);
+            assert!(
+                first.contains(recipient) && first.contains("Tab"),
+                "{first}"
+            );
+            assert!(second.contains("last"), "{second}");
+            assert!(!first.contains("[f]"));
+            assert_eq!(first, shown(&review, 32, 6, 2));
         }
     }
 
     #[test]
-    fn the_approval_card_reveals_characters_that_hide_or_reorder_text() {
-        // A right-to-left override can make a command display as something else.
-        assert_eq!(reveal_hidden("echo\u{202E}cte"), "echo\\u{202E}cte");
-        assert_eq!(reveal_hidden("a\u{200B}b\u{E0041}"), "a\\u{200B}b\\u{E0041}");
-        assert_eq!(reveal_hidden("a\tb"), "a\\tb");
-        // Persian with ZWNJ and plain text are unchanged.
-        assert_eq!(reveal_hidden("می‌شود ls -la"), "می‌شود ls -la");
-        let lines = approval_lines(
-            &ToolCall::new("c1", "bash", r#"{"command":"ls\u202e"}"#),
-            60,
-            10,
-            0,
+    fn large_commands_and_diffs_are_pageable_on_small_screens() {
+        let command = Review::Shell {
+            command: format!("{}END", "x".repeat(256)),
+            cwd: "/tmp/project".into(),
+            reason: None,
+            full_access: false,
+        };
+        let edit = Review::File {
+            path: "a.txt".into(),
+            before: Some("before".into()),
+            after: format!("{}END", "x".repeat(256)),
+            edit: true,
+        };
+        for review in [&command, &edit] {
+            let first = shown(review, 30, 8, 0);
+            assert!(first.contains("Tab") && first.contains("Esc"), "{first}");
+            assert!(first.contains("page 1"), "{first}");
+            assert!(first.contains("once") && first.contains("deny"), "{first}");
+            assert!((1..8).any(|n| shown(review, 30, 8, n).contains("END")));
+            for (width, height) in [(1, 1), (10, 3), (20, 4), (40, 8), (200, 60)] {
+                shown(review, width, height, usize::MAX);
+            }
+        }
+        assert!(shown(&command, 30, 8, 0).contains("processes"));
+        let next = shown(&edit, 30, 8, 1);
+        assert!(
+            next.contains("+ xxxxx"),
+            "a continuation must keep its diff sign: {next}"
         );
-        let shown: String = lines.iter().flat_map(|l| l.spans.iter()).map(|s| s.content.as_ref()).collect();
-        assert!(shown.contains("\\u{202E}"), "{shown}");
+        let large = Review::File {
+            path: "large.txt".into(),
+            before: None,
+            after: "x".repeat(4 * 1024 * 1024),
+            edit: false,
+        };
+        assert!(shown(&large, 60, 10, 0).contains("Tab"));
+    }
+
+    #[test]
+    fn approval_reveals_characters_that_hide_or_reorder_text() {
+        assert_eq!(reveal_hidden("echo\u{202E}cte"), r"echo\u{202E}cte");
+        assert_eq!(reveal_hidden("a\u{200B}b\u{E0041}"), r"a\u{200B}b\u{E0041}");
+        assert_eq!(reveal_hidden("a\tb"), r"a\tb");
+        assert_eq!(reveal_hidden("x\x1b[2J\r\u{061c}"), r"x\u{1B}[2J\r\u{61C}");
+        assert_eq!(reveal_hidden("می‌شود ls -la"), "می‌شود ls -la");
+    }
+
+    #[test]
+    fn every_control_is_visible_even_in_a_single_wide_grapheme() {
+        let text = format!("漢{}END", "\u{E0041}".repeat(20));
+        let rows: Vec<_> = review_rows("$ ", &text, 20).collect();
+        assert!(rows.iter().all(|line| theme::line_width(line) <= 20));
+        let shown: String = rows.iter().map(Line::to_string).collect();
+        assert_eq!(shown.matches(r"\u{E0041}").count(), 20);
+        assert!(shown.ends_with("END"));
+    }
+
+    #[test]
+    fn even_a_three_row_card_lists_the_keys_for_paging() {
+        let review = Review::File {
+            path: "test.txt".into(),
+            before: Some("hello".into()),
+            after: "new".into(),
+            edit: true,
+        };
+        let text = shown(&review, 32, 3, 0);
+        assert!(text.contains("Tab") && text.contains("Esc"), "{text}");
     }
 
     #[test]

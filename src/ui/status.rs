@@ -1,13 +1,78 @@
+//! Workspace and protection summaries in the header and below the composer.
 //! The `• Working (12s • esc to interrupt)` row drawn above the composer
 //! while a response is streaming — plus the shimmering `Retrying` countdown
 //! shown while the client waits out a same-model retry backoff, and the
-//! `Waiting for your approval` row while a tool call needs a `y` / `n`.
+//! approval hint while an action is waiting for review.
 
 use crate::app::{App, RetryView};
 use crate::ui::theme::{self, SPINNER};
 use crate::ui::thinking;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
+
+pub(super) fn workspace_header(app: &App, width: usize) -> Vec<Line<'static>> {
+    let sandbox = &app.sandbox;
+    let folder = if sandbox.has_target() {
+        let label = if width >= 24 { "workspace: " } else { "" };
+        let path = sandbox.config.workspace_root.to_string_lossy();
+        Line::from(vec![
+            Span::styled(label, theme::dim()),
+            Span::raw(theme::display_path(&path, width - label.len())),
+        ])
+    } else if width >= 30 {
+        Line::from("No workspace · /sandbox <path>")
+    } else {
+        Line::from("No workspace")
+    };
+    let mut lines = vec![folder];
+    let mode = Span::styled(
+        sandbox.config.permission_mode.label(),
+        Style::new().fg(theme::ACCENT),
+    );
+    let shell = Span::styled(sandbox.shell_label(), Style::new().bold());
+    if mode.width() + 3 + shell.width() <= width {
+        lines.push(Line::from(vec![
+            mode,
+            Span::styled(" · ", theme::dim()),
+            shell,
+        ]));
+    } else {
+        lines.push(Line::from(mode));
+        lines.extend(theme::wrap_styled(
+            vec![shell],
+            width,
+            Span::raw(""),
+            Span::raw(""),
+        ));
+    }
+    lines
+}
+
+/// In a single row, prioritize the shell restriction, then the mode and folder.
+pub(super) fn render_workspace(frame: &mut Frame, area: Rect, app: &App) {
+    let sandbox = &app.sandbox;
+    let width = usize::from(area.width);
+    let mode = sandbox.config.permission_mode.label();
+    let shell = sandbox.shell_label();
+    let scope_width = mode.len() + 3 + theme::cell_width(shell);
+    let path_width = width.saturating_sub(scope_width + 3);
+    let mut spans = Vec::new();
+    if (sandbox.has_target() && path_width >= 5) || path_width >= "No workspace".len() {
+        let folder = if sandbox.has_target() {
+            theme::display_path(&sandbox.config.workspace_root.to_string_lossy(), path_width)
+        } else {
+            "No workspace".into()
+        };
+        spans.push(Span::raw(folder));
+        spans.push(Span::styled(" · ", theme::dim()));
+    }
+    if width >= scope_width {
+        spans.push(Span::styled(mode, Style::new().fg(theme::ACCENT)));
+        spans.push(Span::styled(" · ", theme::dim()));
+    }
+    spans.push(Span::styled(shell, Style::new().bold()));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
@@ -35,7 +100,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
     let glyph = SPINNER[(app.elapsed_ms() / 120) as usize % SPINNER.len()];
 
-    let working_text = if app.agent_mode && app.config.sandbox.enabled {
+    let working_text = if app.sandbox.tools_enabled() {
         "Working (agent)".to_string()
     } else {
         "Working".to_string()
@@ -56,8 +121,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// The `✻ Waiting for your approval (y approve • n deny • esc to interrupt)`
-/// row: the agent is paused on a tool call until the user answers (`/approve`).
+/// A reminder of the one-time choice while the card is open.
 fn render_approval(frame: &mut Frame, area: Rect, app: &App) {
     let glyph = SPINNER[(app.elapsed_ms() / 120) as usize % SPINNER.len()];
     let line = Line::from(vec![
@@ -66,7 +130,7 @@ fn render_approval(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("Waiting for your approval", Style::new().bold()),
         Span::styled(" (", theme::dim()),
         Span::raw("y"),
-        Span::styled(" approve • ", theme::dim()),
+        Span::styled(" once • ", theme::dim()),
         Span::raw("n"),
         Span::styled(" deny • ", theme::dim()),
         Span::raw("esc"),
@@ -143,6 +207,58 @@ mod tests {
     use crate::config::Config;
     use crate::session::manager::SessionManager;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn working_status_only_announces_the_agent_when_tools_are_available() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 1)).unwrap();
+        for (agent, enabled, target) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            app.sandbox.agent_enabled = agent;
+            app.sandbox.config.enabled = enabled;
+            app.sandbox.config.workspace_root = if target {
+                std::env::temp_dir()
+            } else {
+                Default::default()
+            };
+            terminal
+                .draw(|frame| render(frame, frame.area(), &app))
+                .unwrap();
+            let row: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert_eq!(
+                row.contains("Working (agent)"),
+                agent && enabled && target,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_status_describes_the_single_use_key() {
+        let app = App::new(Config::default(), SessionManager::for_tests());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 1)).unwrap();
+        terminal
+            .draw(|frame| render_approval(frame, frame.area(), &app))
+            .unwrap();
+        let row: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(row.contains("y once") && row.contains("n deny"), "{row}");
+    }
 
     #[test]
     fn the_thinking_row_ends_at_esc_to_interrupt() {

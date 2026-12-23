@@ -2,6 +2,7 @@
 //! wrap with a hanging indent, spinner glyphs, and a bit of formatting.
 
 use ratatui::prelude::*;
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -195,28 +196,63 @@ pub fn fmt_elapsed(secs: u64) -> String {
     )
 }
 
-/// Abbreviate `$HOME` to `~` and center-truncate long paths.
+pub(super) fn hidden(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}' | '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+        )
+}
+
+/// Preserve ordinary text, including joiners in Persian and emoji.
+pub(super) fn reveal_hidden(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(hidden) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            _ if hidden(ch) => out.push_str(&format!("\\u{{{:X}}}", ch as u32)),
+            _ => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn abbreviate_home<'a>(path: &'a str, home: &str) -> Cow<'a, str> {
+    match path.strip_prefix(home) {
+        Some(tail) if !home.is_empty() && (tail.is_empty() || tail.starts_with('/')) => {
+            Cow::Owned(format!("~{tail}"))
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// Abbreviate the home directory and keep the folder name when space is tight.
 pub fn display_path(path: &str, max_width: usize) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let shortened = if !home.is_empty() && path.starts_with(&home) {
-        format!("~{}", &path[home.len()..])
-    } else {
-        path.to_string()
-    };
     if max_width == 0 {
         return String::new();
     }
-    if cell_width(&shortened) <= max_width {
-        return shortened;
+    let path = abbreviate_home(path, &std::env::var("HOME").unwrap_or_default());
+    let path = reveal_hidden(&path);
+    if cell_width(&path) <= max_width {
+        return path.into_owned();
     }
-    let head = max_width / 2 - 1;
-    let tail = max_width - head - 2;
-    let chars: Vec<char> = shortened.chars().collect();
-    format!(
-        "{}…{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
-    )
+    let mut start = path.len();
+    let mut used = 1; // ellipsis
+    for (index, grapheme) in path.grapheme_indices(true).rev() {
+        used += grapheme.width();
+        if used > max_width {
+            break;
+        }
+        start = index;
+    }
+    format!("…{}", &path[start..])
 }
 
 /// Truncate prose (e.g. error bodies) to keep transcript cells manageable.
@@ -279,9 +315,29 @@ mod tests {
 
     #[test]
     fn display_path_abbreviates_home() {
-        std::env::set_var("HOME", "/home/dev");
-        let path = display_path("/home/dev/projects/thing", 100);
-        assert_eq!(path, "~/projects/thing");
+        let home = "/home/dev";
+        assert_eq!(
+            abbreviate_home("/home/dev/projects/thing", home),
+            "~/projects/thing"
+        );
+        assert_eq!(
+            abbreviate_home("/home/developer/app", home),
+            "/home/developer/app"
+        );
+    }
+
+    #[test]
+    fn display_path_respects_narrow_unicode_cell_budgets() {
+        assert_eq!(display_path("/tmp/a\n\u{202E}b", 30), r"/tmp/a\n\u{202E}b");
+        let path = "/長い📦/e\u{301}e\u{301}/工程";
+        for width in 0..20 {
+            let shown = display_path(path, width);
+            assert!(cell_width(&shown) <= width, "{width}: {shown}");
+            assert!(!shown.contains("…\u{301}"));
+            if width >= 5 {
+                assert!(shown.ends_with("工程"), "{width}: {shown}");
+            }
+        }
     }
 
     #[test]

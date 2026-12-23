@@ -5,8 +5,6 @@ mod code;
 mod config;
 mod context;
 mod paths;
-// The sandbox is on hold for a redesign; remove this allow with it.
-#[allow(clippy::all)]
 mod sandbox;
 mod session;
 mod tools;
@@ -73,12 +71,12 @@ fn apply_cli_args(config: &mut Config) -> Result<()> {
             "--sandbox" | "--target" | "--workspace" => {
                 let path = args
                     .next()
-                    .context("--sandbox / --target requires a directory path")?;
+                    .context("--sandbox / --target / --workspace requires a directory path")?;
                 config.sandbox.workspace_root = path;
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "chatTUI\n  --sandbox <dir>   Agent target directory (required for file tools)\n  --target <dir>    Same as --sandbox\n"
+                    "chatTUI\n  --sandbox <dir>   Workspace required for all tools (Ask First by default)\n  --target <dir>    Same as --sandbox\n  --workspace <dir> Same as --sandbox\n"
                 );
                 std::process::exit(0);
             }
@@ -100,14 +98,19 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
     // stops, to draw the final state). An idle app draws nothing.
     let mut selection = Selection::default();
     let mut dirty = true;
+    let mut review_visible = false;
     let mut was_animating = false;
     loop {
+        dirty |= app.poll_shell().await;
         app.receive_token().await;
         app.receive_models();
         dirty |= app.receive_clipboard().await;
         let animating = app.is_animating();
         if dirty || animating || was_animating {
-            terminal.draw(|frame| ui::render(frame, app, &mut selection))?;
+            let frame = terminal.draw(|frame| ui::render(frame, app, &mut selection))?;
+            review_visible = app.overlay.is_none()
+                && app.awaiting_approval()
+                && ui::overlay::review_fits(frame.area);
             dirty = false;
         }
         was_animating = animating;
@@ -116,6 +119,14 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
             loop {
                 match event::read()? {
                     Event::Key(key) if should_handle(&key) => {
+                        // Never accept a positive answer on a resize notice or
+                        // before the review has been drawn after an overlay.
+                        if !review_visible
+                            && app.awaiting_approval()
+                            && matches!(key.code, KeyCode::Char('y' | 'f'))
+                        {
+                            break;
+                        }
                         // Windows sends a Press *and* a Release event per keystroke; only the
                         // press may reach handle_key() or every key would act twice.
                         dirty = true;
@@ -132,6 +143,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
                     }
                     Event::Resize(..) | Event::FocusLost => {
                         selection.cancel();
+                        review_visible = false;
                         dirty = true;
                     }
                     _ => {}
@@ -219,6 +231,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     // Global keys.
     match key.code {
         KeyCode::Esc => {
+            if app.awaiting_approval()
+                && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
+            {
+                return true;
+            }
             app.escape();
             return true;
         }
@@ -301,6 +318,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
             return true;
         }
+        Some(app::Overlay::Permissions { .. }) => {
+            match key.code {
+                KeyCode::Up => app.move_permission_selection(-1),
+                KeyCode::Down => app.move_permission_selection(1),
+                KeyCode::Enter => app.apply_selected_permission(),
+                _ => {}
+            }
+            return true;
+        }
         None => {}
     }
 
@@ -325,14 +351,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     // event (a held key, on backends that report one) and not a ctrl/alt
     // combination — so a stray key can't approve a call.
     if app.awaiting_approval() {
-        let deliberate = key.kind == KeyEventKind::Press
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
+        let deliberate = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if deliberate {
             match key.code {
                 KeyCode::Tab => app.next_approval_page(),
-                KeyCode::Char('y') | KeyCode::Char('Y') => app.answer_approval(true),
-                KeyCode::Char('n') | KeyCode::Char('N') => app.answer_approval(false),
+                KeyCode::Char('y') => app.answer_approval(true),
+                KeyCode::Char('f') => app.approve_file_edits(),
+                KeyCode::Char('n') => app.answer_approval(false),
                 _ => {}
             }
         }
@@ -549,6 +574,47 @@ mod tests {
         assert!(app.composer.is_empty());
         assert!(handle_key(&mut app, key(t, KeyEventKind::Press)));
         assert_eq!(app.composer, "t");
+    }
+
+    #[test]
+    fn permissions_picker_preselects_wraps_and_only_applies_on_enter() {
+        use crate::sandbox::permissions::PermissionMode;
+
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.sandbox.set_mode(PermissionMode::Auto);
+        app.composer = "/permissions".into();
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        handle_key(&mut app, key(KeyCode::Down, KeyEventKind::Press));
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyEventKind::Press));
+        assert!(app.composer.is_empty());
+        assert_eq!(app.sandbox.config.permission_mode, PermissionMode::Auto);
+        handle_key(&mut app, key(KeyCode::Esc, KeyEventKind::Press));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.sandbox.config.permission_mode, PermissionMode::Auto);
+        assert!(app.cells.is_empty());
+
+        for (arrow, mode) in [
+            (KeyCode::Down, PermissionMode::ReadOnly),
+            (KeyCode::Up, PermissionMode::Auto),
+            (KeyCode::Up, PermissionMode::Ask),
+        ] {
+            app.composer = "/permissions".into();
+            app.submit();
+            handle_key(&mut app, key(arrow, KeyEventKind::Press));
+            handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+            assert!(app.overlay.is_none());
+            assert_eq!(app.sandbox.config.permission_mode, mode);
+            assert!(
+                matches!(app.cells.last(), Some(app::Cell::Notice(text)) if text.contains(mode.label()))
+            );
+        }
+        let count = app.cells.len();
+        app.composer = "/permissions".into();
+        app.submit();
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.cells.len(), count);
+        assert!(app.sessions.current().messages.is_empty());
     }
 
     #[test]

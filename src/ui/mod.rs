@@ -52,8 +52,11 @@ pub fn render(frame: &mut Frame, app: &App, selection: &mut selection::Selection
     if app.overlay.is_some() || app.awaiting_approval() {
         selection.cancel();
     }
+    let mut workspace_visible = false;
     selection.render(frame, transcript_area, || {
-        transcript::visible(transcript_area, app)
+        let (rows, visible) = transcript::visible(transcript_area, app);
+        workspace_visible = visible;
+        rows
     });
 
     let mut y = bottom.y;
@@ -86,15 +89,19 @@ pub fn render(frame: &mut Frame, app: &App, selection: &mut selection::Selection
         }
         y += prompt_area.height;
     }
-    y = (y + 1).min(bottom.bottom()); // gap
+    // Use the existing gap above the footer when the header has scrolled away.
+    if !workspace_visible && y < bottom.bottom() {
+        status::render_workspace(frame, row(y, 1), app);
+    }
+    y = (y + 1).min(bottom.bottom());
     if y < bottom.bottom() {
         composer::render_footer(frame, row(y, 1), app);
     }
 
     if let Some(overlay) = app.overlay {
         overlay::render(frame, area, app, overlay);
-    } else if let Some(call) = app.approval_request() {
-        overlay::approval(frame, area, call, app.approval_page());
+    } else if let Some(pending) = app.approval_request() {
+        overlay::approval(frame, area, &pending.review, app.approval_page());
     }
     if no_color() {
         strip_colors(frame.buffer_mut());

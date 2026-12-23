@@ -270,9 +270,9 @@ for details on tool calls, buffering and size checks.
 | `context.model_windows` | Exact `provider/model` keys mapped to context sizes in tokens | `{}` |
 | `sandbox.enabled` | Master switch for agent tool execution | `true` |
 | `sandbox.workspace_root` | Agent target directory. Empty means unset — it never defaults to the current directory or the crate. Same as `--sandbox <dir>` | `""` |
-| `sandbox.permission_mode` | `read-only`, `workspace-write`, `ask-before-write`, `ask-before-shell` or `full-auto`. An unknown value fails closed to `read-only` and says so in the transcript. Set `ask-before-shell` explicitly to require shell approval | derived from the two legacy flags below (`true`/`true` defaults to `full-auto`) |
-| `sandbox.auto_approve` | Legacy flag, consulted only when `permission_mode` is unset | `true` |
-| `sandbox.allow_shell` | Master switch for the `bash` tool (also a legacy flag when `permission_mode` is unset) | `true` |
+| `sandbox.permission_mode` | Initial mode for `/permissions`. Choose `read-only`, `ask` or `auto`. Unknown values fall back to `read-only` | `ask` unless a legacy flag overrides it |
+| `sandbox.auto_approve` | Legacy flag used only when `permission_mode` is unset. `true` selects Auto and `false` selects Ask First with shell disabled | Unset |
+| `sandbox.allow_shell` | Master switch for the `bash` tool in every permission mode | `true` |
 | `bash_timeout` | Hard timeout for `bash`, as a string in `M:SS` format. The command's process group is killed on expiry | `"5:00"` |
 | `sandbox.shell_timeout_secs` | Legacy timeout in seconds; used only when `bash_timeout` is absent. Clamped to at least 1 second | `300` |
 | `sandbox.os_isolation` | `auto` (confine when the Linux kernel supports it, warn honestly otherwise), `require` (refuse to run `bash` when unavailable) or `off` | `auto` |
@@ -367,7 +367,7 @@ The composer is always focused — just start typing and press `Enter` to send.
 | `/agent` | Toggle agent mode (file, shell, and any enabled web tools) |
 | `/web` | Toggle agent web tools for this run (off at startup) |
 | `/network` | Toggle shell network access for this run (on at startup) |
-| `/approve` | Toggle tool approval — `/approve auto` or `/approve manual` |
+| `/permissions` | Choose Read Only, Ask First or Auto in the picker, or set a mode directly with `/permissions read-only`, `/permissions ask` or `/permissions auto` |
 | `/sandbox` | Show the agent target directory and security settings; `/sandbox <path>` sets it |
 | `/quit` | Exit chatTUI |
 
@@ -543,17 +543,17 @@ reports the failure; it does not solve challenges or switch search services.
 For example, ask **“Fetch https://doc.rust-lang.org/book/ and summarize the
 introduction.”** Review the URL or search query (`Tab` pages through long
 values): `y` sends the request; `n` declines. Both tools **always ask**, even
-in `full-auto`; `read-only` mode does not allow them. Neither tool uses a
+in Auto. Read Only blocks both tools. Neither tool uses a
 browser or changes shell isolation.
 
 **Privacy:** Bing receives the approved search terms, not your chat history or
 model API key. A fetched site receives the URL path and query string, never
 your chat provider credential. Tool arguments and results are saved in the
 conversation and sent to the chat provider as context. Don't approve private code, secrets
-or signed URLs. Web content is untrusted: use `/approve manual` if you also
+or signed URLs. Web content is untrusted. Use `/permissions ask` if you also
 want to review file changes and shell commands that follow. For research without
 shell access or automatic file changes, set `sandbox.permission_mode` to
-`"ask-before-write"` and `sandbox.allow_shell` to `false`. `Esc` interrupts a
+`"ask"` and `sandbox.allow_shell` to `false`. `Esc` interrupts a
 request but cannot retract data already sent.
 
 **Limits:** Fetches require HTTPS on port 443, a public DNS hostname and a
@@ -629,22 +629,15 @@ What is actually enforced — and what is not:
   sandbox; and if your user account can access privileged host resources
   (e.g. a container-daemon socket), remove that access on the host — no
   in-process sandbox can close it.
-- **Permissions:** `sandbox.permission_mode` selects `read-only`,
-  `workspace-write`, `ask-before-write`, `ask-before-shell` or `full-auto`.
-  When unset, the legacy `auto_approve` / `allow_shell` flags decide: the
-  default (`true` / `true`) means `full-auto`, so shell commands run without
-  approval once an agent target is set. Set `sandbox.permission_mode` to
-  `"ask-before-shell"` to require confirmation for each shell command.
-  An unknown value fails closed to `read-only` and says so in the transcript.
-  `ask-*` modes pause the agent on an approval card showing exactly what is
-  about to run — the full shell command, or the file plus its `+added
-  -removed` line counts, with `ctrl+t` opening the diff or command output.
-  `y` runs the call, `n` declines it and tells the model why so it does not
-  simply repeat it. Approving grants only what that mode asks about, so it
-  can never widen a mode that forbids the action outright. Separately,
-  `/approve manual` asks before *every* mutating call (write, edit, shell)
-  even under an allow mode; `/approve auto` (the default) leaves the decision
-  to the permission mode. On non-Unix platforms the `bash` tool fails closed
+- **Permissions** — Open `/permissions` with the current mode highlighted.
+  Use `↑` and `↓` to browse, `Enter` to apply, or `Esc` to cancel.
+  **Read Only** allows reading and listing permitted project files.
+  **Ask First** (the default) asks before file changes and shell commands.
+  **Auto** allows permitted file changes and protected offline commands
+  without prompting. Network requests, web tools and Full Access still
+  require approval each time. Changing modes clears file edit grants and
+  respects `sandbox.allow_shell`. Switching conversations or workspaces
+  restores the configured mode. On non-Unix platforms the `bash` tool fails closed
   rather than running without cancellable process-group cleanup.
 - **Context-aware file tools:** `read_file` serves numbered windows of at
   most 1,000 lines (250 by default), so large files are paged through

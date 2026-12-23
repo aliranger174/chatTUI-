@@ -176,7 +176,6 @@ impl ApiClient {
 }
 
 /// Validate the whole batch against the exact tools offered on this attempt.
-/// The local registry only declares object arguments with strings and unsigned integers.
 fn validate_batch(request: &CompletionRequest, turn: &CompletedTurn) -> Result<()> {
     use anyhow::ensure;
     use serde_json::Value;
@@ -217,13 +216,12 @@ fn validate_batch(request: &CompletionRequest, turn: &CompletedTurn) -> Result<(
             let valid = match tool.parameters["properties"][name]["type"].as_str() {
                 Some("string") => value.is_string(),
                 Some("integer") => value.is_u64(),
+                Some("boolean") => value.is_boolean(),
                 _ => false,
             };
             ensure!(valid, "unknown or invalid argument for tool {}", tool.name);
         }
-        if matches!(call.name.as_str(), "fetch_url" | "web_search") {
-            crate::tools::web::WebRequest::parse(&call.name, &call.arguments)?;
-        }
+        crate::tools::Arguments::parse(call)?;
     }
     Ok(())
 }
@@ -333,6 +331,38 @@ mod tests {
             assert!(client.stream_request(request.clone(), tx).await.is_err());
             assert!(rx.recv().await.is_none());
             assert_eq!(attempts.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn redesign_bash_accepts_only_explicit_reasoned_network_requests() {
+        use crate::api::types::ToolCall;
+        let request = CompletionRequest::new(vec![], "fixture".into(), None)
+            .with_tools(crate::tools::all_tools());
+        let valid = |args: &str| {
+            validate_batch(
+                &request,
+                &CompletedTurn {
+                    calls: vec![ToolCall::new("1", "bash", args)],
+                    usage: None,
+                },
+            )
+            .is_ok()
+        };
+        assert!(valid(
+            r#"{"command":"true","network":true,"reason":"run local test"}"#
+        ));
+        assert!(valid(r#"{"command":"true","network":false}"#));
+        assert!(valid(r#"{"command":"true"}"#));
+        for args in [
+            r#"{"command":"true","network":true}"#,
+            r#"{"command":"true","network":"true","reason":"test"}"#,
+            r#"{"command":"true","network":true,"reason":" "}"#,
+            r#"{"command":"true","network":true,"reason":null}"#,
+            r#"{"command":"true","network":true,"network":false}"#,
+            r#"{"command":"true","elevated":true}"#,
+        ] {
+            assert!(!valid(args), "{args}");
         }
     }
 

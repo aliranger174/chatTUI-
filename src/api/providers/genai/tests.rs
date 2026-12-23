@@ -250,7 +250,7 @@ async fn model_picker_rejects_oversized_or_empty_lists() {
 }
 
 #[tokio::test]
-async fn sdk_serializes_the_registered_web_tool_schemas() {
+async fn sdk_serializes_the_registered_shell_and_web_tool_schemas() {
     let answer = json!({"type":"text_delta","text":"done"});
     for (kind, reply, schema) in [
         (
@@ -286,7 +286,11 @@ async fn sdk_serializes_the_registered_web_tool_schemas() {
         } else {
             tools
         };
-        for (name, key) in [("web_search", "query"), ("fetch_url", "url")] {
+        for (name, key) in [
+            ("web_search", "query"),
+            ("fetch_url", "url"),
+            ("bash", "command"),
+        ] {
             let name = match (kind, name) {
                 (ProviderKind::Anthropic, "web_search") => "chattui_web_search",
                 _ => name,
@@ -299,6 +303,11 @@ async fn sdk_serializes_the_registered_web_tool_schemas() {
                 .find(|tool| tool["name"] == name)
                 .unwrap();
             assert_eq!(declaration[schema]["required"], json!([key]), "{kind:?}");
+            if name == "bash" {
+                let fields = &declaration[schema]["properties"];
+                assert_eq!(fields["network"]["type"], "boolean", "{kind:?}");
+                assert_eq!(fields["reason"]["type"], "string", "{kind:?}");
+            }
         }
         if kind == ProviderKind::Anthropic {
             assert!(tools

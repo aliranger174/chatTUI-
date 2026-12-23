@@ -35,14 +35,22 @@ async fn large_write_reaches_disk_intact_and_the_agent_receives_the_result() {
     app.sandbox.set_target(root.to_str().unwrap()).unwrap();
     app.sessions.add_message("user", "write the file").unwrap();
     app.start_stream().unwrap();
+    let mut reviewed = false;
     tokio::time::timeout(Duration::from_secs(20), async {
         while app.streaming {
             app.receive_token().await;
+            if let Some(approval) = app.approval_request() {
+                assert!(!reviewed && !root.join("large.txt").exists());
+                assert!(matches!(&approval.review, crate::sandbox::Review::File { after, .. } if *after == content));
+                reviewed = true;
+                app.answer_approval(true);
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
     .unwrap();
+    assert!(reviewed);
     let actual = std::fs::read_to_string(root.join("large.txt"));
     std::fs::remove_dir_all(root).unwrap();
     assert!(actual.is_ok_and(|text| text == content));
@@ -327,7 +335,6 @@ async fn gateway_truncated_tool_after_text_sends_only_an_error_then_continues() 
         app.sandbox
             .set_target(std::env::temp_dir().to_str().unwrap())
             .unwrap();
-        app.agent_mode = true;
         app.sessions.add_message("user", "test").unwrap();
         app.start_stream().unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {

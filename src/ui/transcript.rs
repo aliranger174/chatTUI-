@@ -3,15 +3,19 @@
 //! until the user scrolls back.
 
 use crate::app::{App, Cell};
-use crate::ui::{markdown, selection::Row, theme, thinking};
+use crate::ui::{markdown, selection::Row, status, theme, thinking};
 use ratatui::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
-pub(super) fn visible(area: Rect, app: &App) -> Vec<Row> {
+/// Visible transcript rows and whether the workspace still appears in the header.
+pub(super) fn visible(area: Rect, app: &App) -> (Vec<Row>, bool) {
     let width = area.width.max(20) as usize;
     let mut lines: Vec<Row> = Vec::new();
-    let header = header_lines(app, width.saturating_sub(4));
+    let inner = width.saturating_sub(4).min(56);
+    let mut header = header_lines(app, inner);
+    let workspace_row = header.len() + 1; // top border
+    header.extend(status::workspace_header(app, inner));
+    let workspace_end = header.len() + 1;
     for line in theme::with_border(header) {
         lines.push(if line.spans.len() == 1 {
             Row::decoration(line)
@@ -58,12 +62,13 @@ pub(super) fn visible(area: Rect, app: &App) -> Vec<Row> {
         .saturating_sub(app.scroll_from_bottom as usize)
         .max(height.min(lines.len()));
     lines.truncate(end);
-    lines.split_off(end.saturating_sub(height))
+    let start = end.saturating_sub(height);
+    let workspace_visible = start <= workspace_row && end >= workspace_end;
+    (lines.split_off(start), workspace_visible)
 }
 
 /// The `>_< chatTUI (vX)` card shown at the top of every session.
-fn header_lines(app: &App, max_inner: usize) -> Vec<Line<'static>> {
-    let inner = max_inner.min(56);
+fn header_lines(app: &App, inner: usize) -> Vec<Line<'static>> {
     let title = vec![
         Span::styled(">_< ", theme::dim()),
         Span::styled("chatTUI", Style::new().bold()),
@@ -91,52 +96,13 @@ fn header_lines(app: &App, max_inner: usize) -> Vec<Line<'static>> {
         model_line.push(Span::styled("/model", Style::new().fg(theme::ACCENT)));
         model_line.push(Span::styled(" to change", theme::dim()));
     }
-    let dir_label = "directory: ";
-    let dir = theme::display_path(&current_dir(), inner.saturating_sub(dir_label.len()));
-    let dir_line = vec![Span::styled(dir_label, theme::dim()), Span::raw(dir)];
-
-    let sandbox_label = "sandbox: ";
-    let (sandbox_status, sandbox_color) = if !app.config.sandbox.enabled {
-        ("off".to_string(), Color::DarkGray)
-    } else if app.sandbox.has_target() {
-        (
-            format!(
-                "on ({})",
-                theme::display_path(
-                    app.sandbox.config.workspace_root.to_string_lossy().as_ref(),
-                    30,
-                )
-            ),
-            Color::Green,
-        )
-    } else {
-        ("no target ".to_string(), Color::Yellow)
-    };
-    let sandbox_line = vec![
-        Span::styled(sandbox_label, theme::dim()),
-        Span::styled(sandbox_status, Style::new().fg(sandbox_color)),
-    ];
 
     vec![
         Line::from(title),
         Line::from(""),
         Line::from(provider_line),
         Line::from(model_line),
-        Line::from(dir_line),
-        Line::from(sandbox_line),
     ]
-}
-
-/// The app never changes its working directory, so it is read once
-/// instead of on every frame.
-fn current_dir() -> String {
-    static DIR: OnceLock<String> = OnceLock::new();
-    DIR.get_or_init(|| {
-        std::env::current_dir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "?".into())
-    })
-    .clone()
 }
 
 /// One compact activity row per tool call. The full arguments stay in the
@@ -305,7 +271,10 @@ fn cell_lines<'a>(
             let style = Style::new().fg(theme::ERROR_COLOR);
             Row::wrapped(
                 theme::wrap_styled(
-                    vec![Span::styled(theme::clamp_text(text, 600), style)],
+                    vec![Span::styled(
+                        theme::reveal_hidden(&theme::clamp_text(text, 600)).into_owned(),
+                        style,
+                    )],
                     width,
                     Span::styled("⚠ ", style),
                     Span::styled("  ", style),
@@ -316,7 +285,9 @@ fn cell_lines<'a>(
         }
         Cell::Notice(text) => Row::wrapped(
             theme::wrap_styled(
-                vec![Span::raw(theme::clamp_text(text, 400))],
+                vec![Span::raw(
+                    theme::reveal_hidden(&theme::clamp_text(text, 400)).into_owned(),
+                )],
                 width,
                 Span::styled("• ", Style::new().fg(theme::ACCENT)),
                 Span::raw("  "),
@@ -363,10 +334,133 @@ mod tests {
             .draw(|frame| {
                 let area = frame.area();
                 crate::ui::selection::Selection::default()
-                    .render(frame, area, || visible(area, app));
+                    .render(frame, area, || visible(area, app).0);
             })
             .unwrap();
         terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn the_header_never_implies_the_current_directory_is_a_workspace() {
+        let app = App::new(Config::default(), SessionManager::for_tests());
+        let text = screen(&app);
+        for part in [
+            "No workspace",
+            "/sandbox <path>",
+            "Ask First",
+            "All tools off",
+        ] {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
+        assert!(!text.contains("directory:") && !text.contains("sandbox: on"));
+    }
+
+    #[test]
+    fn sandbox_diagnostics_reveal_controls_in_paths_and_failure_messages() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.sandbox.config.workspace_root = "/tmp/a\u{202E}b".into();
+        app.sandbox.shell =
+            crate::sandbox::os_isolation::ShellStatus::Blocked("fault\x1b[2J".into());
+        app.composer = "/sandbox".into();
+        app.submit();
+        let text = screen(&app);
+        assert!(
+            text.contains(r"a\u{202E}b") && text.contains(r"fault\u{1B}[2J"),
+            "{text}"
+        );
+        assert!(!text.contains(['\u{202E}', '\x1b']));
+    }
+
+    #[test]
+    fn header_shows_effective_access_without_backend_details() {
+        use crate::sandbox::os_isolation::ShellStatus;
+        use crate::sandbox::permissions::PermissionMode;
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.sandbox.config.workspace_root = "/tmp/project".into();
+        for (state, expected) in [
+            (ShellStatus::Unchecked, "Shell unchecked"),
+            (
+                ShellStatus::Blocked("Bubblewrap failed".into()),
+                "Shell blocked",
+            ),
+            (
+                ShellStatus::Available {
+                    network_error: None,
+                },
+                "Shell offline by default",
+            ),
+            (
+                ShellStatus::Available {
+                    network_error: Some("private".into()),
+                },
+                "Shell offline only",
+            ),
+            (ShellStatus::FullAccess, "Full Access · ask every time"),
+        ] {
+            app.sandbox.shell = state;
+            let text = screen(&app);
+            assert!(
+                text.contains("/tmp/project") && text.contains("Ask First"),
+                "{text}"
+            );
+            assert!(text.contains(expected), "{expected} missing from {text}");
+            assert!(!text.contains("Bubblewrap") && !text.contains("private"));
+        }
+        app.sandbox.set_mode(PermissionMode::ReadOnly);
+        assert!(screen(&app).contains("Read Only · Shell disabled"));
+        app.sandbox.set_mode(PermissionMode::Auto);
+        app.sandbox.agent_enabled = false;
+        assert!(screen(&app).contains("Auto · Agent off · all tools off"));
+    }
+
+    #[test]
+    fn narrow_header_shows_the_folder_and_wraps_the_shell_state() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.sandbox.config.workspace_root = "/tmp/long-path/工程".into();
+        app.sandbox.shell = crate::sandbox::os_isolation::ShellStatus::FullAccess;
+        let lines = status::workspace_header(&app, 16);
+        let text = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("工程") && text.contains("Ask First"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Full Access") && text.contains("every time"),
+            "{text}"
+        );
+        for line in &lines {
+            assert!(theme::line_width(line) <= 16, "{line}");
+        }
+    }
+
+    #[test]
+    fn workspace_status_stays_visible_after_the_header_scrolls_away() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.sandbox.config.workspace_root = "/workspace/project".into();
+        app.cells = (0..24).map(|n| Cell::Notice(format!("note {n}"))).collect();
+        for (height, offset) in [(14, 0), (14, 10), (8, u16::MAX)] {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            app.scroll_from_bottom = offset;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &app, &mut Default::default()))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert_eq!(text.contains(">_< chatTUI"), height == 8, "{text}");
+            assert!(
+                text.contains("/workspace/project · Ask First · Shell"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

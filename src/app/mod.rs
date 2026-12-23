@@ -8,7 +8,7 @@
 //! - [`composer`]: text editing, cursor movement, paste and history recall
 //! - [`commands`]: slash commands and the slash popup
 //! - [`streaming`]: running a chat request, consuming its tokens, and the
-//!   agent's tool rounds (which pause for the user's OK in manual approval)
+//!   agent's tool rounds (including one-call approvals)
 //! - [`models`]: the `/model` picker and model selection
 //! - [`providers`]: the `/provider` picker and switching
 //! - [`overlay`]: the full-screen popups (shortcuts, history, code, models)
@@ -27,13 +27,12 @@ pub use overlay::Overlay;
 
 use crate::api::types::{CompletedTurn, StreamEvent, ToolCall};
 use crate::config::Config;
-use crate::sandbox::os_isolation::OsIsolation;
+use crate::sandbox::os_isolation::{OsIsolation, ShellStatus};
 use crate::sandbox::permissions::{PermissionMode, ToolKind};
-use crate::sandbox::{Sandbox, SandboxConfig};
+use crate::sandbox::{Approval, Sandbox, SandboxConfig, ToolOutcome};
 use crate::session::manager::SessionManager;
 use anyhow::Result;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
@@ -127,6 +126,13 @@ struct ClipboardPending {
     block: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Once,
+    File,
+    Deny,
+}
+
 /// One ordered agent tool round. Either parked on approval or polling one
 /// background task; terminal input and redraws never await the task.
 struct ToolRound {
@@ -135,16 +141,28 @@ struct ToolRound {
     next: usize,
     /// How many of the calls that already ran failed (feeds the health guards).
     failures: usize,
-    /// The user's answer for `calls[next]`; `None` while the prompt is up.
-    answer: Option<bool>,
-    /// Page of a long command, URL or search query on the approval card.
+    pending: Option<Box<Approval>>,
+    answer: Option<Answer>,
+    /// Current page of the action review, reset after each answer.
     approval_page: usize,
     /// At most one tool at a time; results are recorded in model order.
-    in_flight: Option<JoinHandle<Result<String>>>,
+    in_flight: Option<JoinHandle<Result<ToolOutcome>>>,
     /// Esc requests cancellation. The current file operation is allowed to
     /// finish so we can report its actual outcome before closing the round.
     cancelled: bool,
     cancel: Arc<AtomicBool>,
+}
+
+struct ShellProbe {
+    task: JoinHandle<ShellStatus>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ShellProbe {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.task.abort();
+    }
 }
 
 pub struct App {
@@ -186,11 +204,7 @@ pub struct App {
     pub should_quit: bool,
     // Agent / Sandbox state
     pub sandbox: Sandbox,
-    pub agent_mode: bool,
-    /// `/approve`: `false` = auto (no extra prompts; configured `ask-*`
-    /// modes still ask), `true` = manual (the agent pauses for the user's OK
-    /// before it writes, edits or runs shell commands). Starts in auto.
-    pub manual_approval: bool,
+    shell_probe: Option<ShellProbe>,
     /// The tool round parked on an approval prompt, if any.
     tool_round: Option<ToolRound>,
     /// Fingerprint (sorted name+arguments) of the previous tool round —
@@ -212,54 +226,53 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, sessions: SessionManager) -> Self {
-        // Build sandbox from config — never default to process cwd.
-        // An explicit `permission_mode` wins; when it is unset the legacy
-        // auto_approve/allow_shell flags decide. Their default true/true
-        // combination retains the historical full-auto behavior.
-        // An unknown mode fails closed to read-only until config is fixed.
-        let (permission_mode, mode_error) = match config.sandbox.permission_mode.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => match PermissionMode::parse(raw) {
-                Some(mode) => (mode, None),
-                None => (
-                    PermissionMode::ReadOnly,
-                    Some(format!(
-                        "unknown sandbox.permission_mode '{raw}' — valid modes: read-only, \
-                         workspace-write, ask-before-write, ask-before-shell, full-auto"
-                    )),
-                ),
+        // Translate the old switches once. A shell prohibition belongs to the
+        // configuration, so changing the chat's mode cannot remove it.
+        let settings = &config.sandbox;
+        let mut allow_shell = settings.allow_shell;
+        let mut mode_error = None;
+        let mut migration = None;
+        let permission_mode = match settings.permission_mode.as_deref().map(str::trim) {
+            None => match settings.auto_approve {
+                None => PermissionMode::Ask,
+                Some(true) => PermissionMode::Auto,
+                Some(false) => {
+                    allow_shell = false;
+                    PermissionMode::Ask
+                }
             },
-            _ => (
-                PermissionMode::from_legacy_flags(
-                    config.sandbox.auto_approve,
-                    config.sandbox.allow_shell,
-                ),
-                None,
-            ),
-        };
-        // Kernel isolation for shell commands: auto (default) / require /
-        // off. An unknown value falls back to auto and reports the typo.
-        let (os_isolation, isolation_error) = match config.sandbox.os_isolation.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => match OsIsolation::parse(raw) {
-                Some(mode) => (mode, None),
-                None => (
-                    OsIsolation::Auto,
-                    Some(format!(
-                        "unknown sandbox.os_isolation '{raw}' — valid values: auto, require, off"
-                    )),
-                ),
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "workspace-write" => {
+                    allow_shell = false;
+                    PermissionMode::Auto
+                }
+                "ask-before-write" => {
+                    allow_shell = false;
+                    PermissionMode::Ask
+                }
+                "ask-before-shell" => {
+                    migration = Some("ask-before-shell now uses Ask First. File writes and edits also require approval.");
+                    PermissionMode::Ask
+                }
+                "full-auto" | "fullauto" => PermissionMode::Auto,
+                _ => PermissionMode::parse(raw).unwrap_or_else(|| {
+                    mode_error = Some(format!(
+                        "unknown sandbox.permission_mode {raw:?} — using Read Only. Choose read-only, ask or auto."
+                    ));
+                    PermissionMode::ReadOnly
+                }),
             },
-            _ => (OsIsolation::Auto, None),
         };
+        let os_isolation = OsIsolation::parse(settings.os_isolation.as_deref().unwrap_or("auto"))
+            .unwrap_or(OsIsolation::Invalid);
         let sandbox_config = SandboxConfig {
-            enabled: config.sandbox.enabled,
-            workspace_root: PathBuf::new(),
-            auto_approve: config.sandbox.auto_approve,
-            allow_shell: config.sandbox.allow_shell,
-            max_file_size: 1024 * 1024,
+            enabled: settings.enabled,
+            allow_shell,
             shell_timeout: Duration::from_secs(config.bash_timeout_secs()),
             permission_mode,
             os_isolation,
-            extra_sensitive_names: config.sandbox.extra_sensitive_names.clone(),
+            extra_sensitive_names: settings.extra_sensitive_names.clone(),
+            ..SandboxConfig::default()
         };
         let mut sandbox = Sandbox::new(sandbox_config);
         let mut target_error = None;
@@ -298,8 +311,7 @@ impl App {
             delete_armed: None,
             should_quit: false,
             sandbox,
-            agent_mode: true, // Agent mode enabled by default when sandbox enabled
-            manual_approval: false,
+            shell_probe: None,
             tool_round: None,
             agent_last_round_key: None,
             agent_repeat_failures: 0,
@@ -314,10 +326,15 @@ impl App {
             app.push_error(format!("sandbox target from config is invalid: {error}"));
         }
         if let Some(error) = mode_error {
-            app.push_error(format!("sandbox {error}"));
+            app.push_error(error);
         }
-        if let Some(error) = isolation_error {
-            app.push_error(format!("sandbox {error}"));
+        if let Some(notice) = migration {
+            app.push_notice(notice.into());
+        }
+        if os_isolation == OsIsolation::Invalid {
+            app.push_error(
+                "Shell blocked. Unknown sandbox.os_isolation. Choose auto, require or off.".into(),
+            );
         }
         app
     }
@@ -599,12 +616,7 @@ impl App {
     pub fn context_summary(&self) -> String {
         let session = self.sessions.current();
         let messages = session.messages.len();
-        let approval = if self.manual_approval {
-            " · approve:manual"
-        } else {
-            ""
-        };
-        format!("{} · {messages} msgs{approval}", self.context_indicator())
+        format!("{} · {messages} msgs", self.context_indicator())
     }
 }
 

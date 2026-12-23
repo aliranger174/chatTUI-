@@ -13,7 +13,8 @@ flowchart TD
     Config --> App[App: state and commands]
     Sessions --> App
     App --> UI[ui: render transcript, composer, status, overlays]
-    App --> Api[ApiClient: same-model retries]
+    App --> Context[Context: budgets and request-only summaries]
+    Context --> Api[ApiClient: same-model retries]
     Api --> Backend[GenaiBackend]
     Backend --> Remote[OpenAI-compatible, Anthropic, Gemini, or Ollama endpoint]
     Api --> Outcome[CompletedTurn or error]
@@ -22,9 +23,9 @@ flowchart TD
     Events --> App
     App --> Tools[tools: registered model-call schemas]
     Tools --> Sandbox[sandbox: permissions and local tools]
-    Tools --> Web[web: approved public HTTPS]
+    Sandbox --> Web[web: approved public HTTPS]
     Sandbox --> Files[workspace file operations]
-    Sandbox --> Shell[Unix shell worker and optional Linux isolation]
+    Sandbox --> Shell[Supervised shell and platform protection]
     App --> Sessions
 ```
 
@@ -37,8 +38,8 @@ The application is divided into these boundaries:
 | `config.rs`, `paths.rs` | Provider registry, credentials, model choices, HTTP timeouts, agent limits, sandbox settings, and the shared per-user data-directory path. |
 | `app/` | Application state and user actions: composer, slash commands, provider/model pickers, overlays, request preparation, stream consumption, and agent rounds. |
 | `api/` | Protocol-neutral chat types and orchestration, failure classification, model discovery and the `genai` integration. |
-| `tools/` | Tool schemas sent to models and web-tool dispatch. |
-| `sandbox/` | Workspace file operations, application permissions, shell supervision, sensitive-name checks, and Linux Landlock/seccomp setup. |
+| `tools/` | Tool schemas, strict argument parsing and approved web requests. |
+| `sandbox/` | Permission decisions, action reviews, workspace file access, shell supervision and OS protection. |
 | `session/` | Persistent conversations and atomic JSON snapshots. |
 | `ui/` | Ratatui rendering, transcript formatting and selection, markdown subset, reasoning display, status rows, and overlays. |
 | `clipboard.rs`, `code.rs` | Fenced-code extraction and best-effort system/terminal clipboard support. |
@@ -53,7 +54,7 @@ The application is divided into these boundaries:
 6. The main loop polls app-side work, draws when needed, polls terminal input for up to 50 ms, then drains queued events. Active work, retry countdowns and quit hints trigger redraws, including one final frame when they stop. A pending approval can sit idle. Ordinary mouse movements leave the screen unchanged. It accepts only key presses and repeats (not key releases), scrolls the transcript three lines per wheel notch when no overlay or approval is open, forwards paste events to the composer, and checks the quit state.
 7. On exit, the terminal guard disables focus reporting, mouse capture and bracketed paste, leaves the alternate screen, disables raw mode, and shows the cursor. `/quit` and double `Ctrl+C` request exit. If a tool is still running, shutdown first interrupts it and waits for its outcome to be recorded; the runtime is not dropped while that tool outcome is unknown.
 
-The main loop calls `receive_token`, `receive_models`, and `receive_clipboard` before each draw. These methods poll channels or completed task handles rather than blocking the UI on unfinished network, shell, filesystem, or clipboard work.
+The main loop calls `poll_shell`, `receive_token`, `receive_models`, and `receive_clipboard` before each draw. These methods poll channels or completed task handles rather than blocking the UI on unfinished network, shell, filesystem, or clipboard work.
 
 ## Configuration and runtime defaults
 
@@ -75,15 +76,30 @@ Relevant defaults are:
 | Connect timeout | 15 seconds; clamped to at least one second when constructing a client. |
 | Model-progress idle timeout | 90 seconds without answer text, reasoning or tool-call progress. SSE heartbeat traffic does not reset this timer. |
 | `sandbox.enabled` | `true`, while no workspace is implicitly selected. |
-| `sandbox.permission_mode` | Unset; derived from legacy switches. The default `auto_approve=true`, `allow_shell=true` resolves to `full-auto`. |
-| `sandbox.os_isolation` | `auto`; apply Linux isolation when available and report any missing layer. |
-| Agent mode | Enabled in the app state. Tools are still unavailable until the sandbox is enabled and a workspace is explicitly set. |
-| Manual approval | Off. Configured `ask-before-*` modes and all web requests still require approval. |
-| Shell network | On for this app run; `/network` toggles it. |
-| Web tools | Off until `/web` enables them. |
-| Shell timeout | 300 seconds by default. Top-level `bash_timeout` in `M:SS` takes precedence over legacy `sandbox.shell_timeout_secs`; enforcement clamps the result to at least one second. |
+| `sandbox.permission_mode` | Ask First unless a mode or legacy approval flag selects another policy. |
+| `sandbox.allow_shell` | `true`. Setting this to `false` disables only the shell, including Full Access, in every mode. |
+| `sandbox.os_isolation` | `auto` requires a working protected shell. `require` is an alias. Only `off` requests Full Access. |
+| Agent mode | On. Disabling the agent, disabling the sandbox or leaving the workspace unset disables every tool. |
+| Shell network | `ask` permits one-command requests. Protected commands start offline. |
+| Web tools | Off until `/web` enables them. Every request requires approval. |
+| Shell timeout | 300 seconds. Top-level `bash_timeout` in `M:SS` takes precedence over legacy `sandbox.shell_timeout_secs`. The minimum is one second. |
 
-Unknown permission-mode values fail closed to `read-only` and add a transcript error. Unknown OS-isolation values fall back to `auto` and are reported. Selecting a provider, setting effort, choosing a workspace and changing approval or other toggles affect the current run only.
+`App::new` translates legacy settings once, without rewriting the configuration file. An explicit `sandbox.permission_mode` takes precedence over `sandbox.auto_approve`. Spellings are case-insensitive. A configured shell prohibition survives all temporary mode changes.
+
+| Configured value | Effective mode | Additional effect |
+| --- | --- | --- |
+| `read-only` or `readonly` | Read Only | Only permitted reads and listings. |
+| `ask` or `manual` | Ask First | Review file changes and commands. |
+| `auto`, `full-auto` or `fullauto` | Auto | Protected offline commands and permitted file changes can run unattended. |
+| `workspace-write` | Auto | Shell disabled. |
+| `ask-before-write` | Ask First | Shell disabled. |
+| `ask-before-shell` | Ask First | A startup notice explains that file writes and edits now require approval too. |
+| No mode and no `auto_approve` | Ask First | Default for new configurations. |
+| No mode and `auto_approve: false` | Ask First | Shell disabled. |
+| No mode and `auto_approve: true` | Auto | Still respects `allow_shell`. |
+| Unknown mode | Read Only | Show a configuration error. |
+
+An unknown `os_isolation` blocks the shell with an error. Workspace selection, temporary approval mode, agent, shell network and web controls do not write config or session preferences. A new or different conversation or a different canonical workspace restores the configured permission mode. The agent, web and shell network controls last for the app run. Neither network control changes model-provider connectivity.
 
 ## Terminal input and `App` state
 
@@ -102,14 +118,17 @@ Slash commands dispatch locally rather than becoming model messages. Only a know
 | `/history`, `/code`, `/model`, `/provider` | Open the corresponding picker. `/model <id>` and `/provider <id>` can also be set directly. |
 | `/effort` | Open the effort picker or use `/effort <level>` to set a level directly. |
 | `/agent` | Toggle agent mode. The mode does not bypass sandbox or permission gates. |
-| `/network`, `/web` | Toggle shell network access or web tools for the current app run. Neither accepts arguments. |
-| `/approve`, `/approve auto`, `/approve manual` | Toggle or set manual approval for eligible local side-effecting tools. |
-| `/sandbox` | Show status; `/sandbox <path>` selects and canonicalizes a workspace. |
+| `/network` | Show the shell request policy. `/network ask` permits requests and `/network off` forbids them. |
+| `/web` | Toggle web requests independently of shell access. |
+| `/permissions` | Open the permission picker or set the mode directly with `/permissions read-only`, `/permissions ask` or `/permissions auto`. `manual` aliases `ask`. |
+| `/sandbox` | Show the folder, mode, shell status, backend, timeout and network policies. `/sandbox <path>` selects a workspace. Reselecting a blocked workspace starts a fresh check. |
 | `/quit` | Request application exit. |
 
 The model picker fetches the active provider's model list in the background and caches it for five minutes; `r` refreshes it. Native Ollama allows a missing API key. Direct `/model <id>` uses a case-insensitive exact match, then a unique prefix or suffix from the cache, and otherwise keeps the argument as typed. The provider picker shows configured endpoints and whether a key is available; switching providers does not rewrite session history.
 
 `/effort` opens a centered overlay card with the active level preselected. Up/Down move through the seven choices and wrap at either end; Enter applies the selected level and closes the card, while Escape closes it without changing the value. `/effort <level>` sets a value directly. Both forms change the in-memory setting for the current run and do not write back to `config.json`.
+
+`/permissions` opens with the active sandbox mode selected. Up/Down wrap through Read Only, Ask First and Auto and preview each mode. Enter applies the selection. Escape leaves the mode unchanged. The picker and direct commands both use `Sandbox::set_mode`, which clears file edit grants only when the mode changes. The choice lasts until the conversation or workspace changes.
 
 The `Esc` action cancels an active drag, closes an overlay, interrupts a running stream, or clears composer text, in that order. `Ctrl+C` must be pressed twice within two seconds to request exit. During a tool round, the UI remains alive until the current operation is resolved and queued calls have replay-safe results.
 
@@ -126,7 +145,7 @@ The app trims the message, skips empty input and enforces the 1 MiB limit. It ch
 1. Requires a selected model and checks credentials for all protocols except native Ollama.
 2. Reconstructs protocol-neutral API messages from the saved transcript. Message content is replayed exactly as saved; reasoning is kept in its own field and never replayed, so a literal `<think>` in any message is ordinary text. A malformed or oversized argument object in an unsigned batch becomes `{}` for replay, with a notice. If the batch carries a replayable signature, the app stops before sending the damaged batch. New messages carry the provider, model and replay format version for signatures. A mismatch omits the signatures. Legacy messages use the signature shape to distinguish Anthropic blocks from Gemini signatures.
 3. Normalizes the reconstructed history through `pair_history_tools`: assistant messages with empty content (such as reasoning-only turns) are omitted when they have no tool calls. Assistant turns with tool calls remain eligible for replay even when their text is empty. Results are paired immediately with the assistant turn that requested them (call ids within a turn are unique, because duplicates and empty ids are rejected when the stream arrives), missing results are backfilled with a cautious “may have run” result, and orphan results are excluded from the outgoing request. These transformations leave saved history unchanged.
-4. Determines whether agent tools can be offered. This requires agent mode, both sandbox enable switches, and a selected workspace. If enabled, it adds the agent system prompt only when the reconstructed history has no system message. Tool schemas are supplied for file and shell tools; web schemas are added only when web access checks pass. The API client rejects calls to unadvertised tools. The runtime permission layer still checks every accepted call.
+4. Filters tool schemas through the current sandbox policy and shell status. When tools are enabled and the history has no system message, the agent prompt includes the selected folder, mode, shell availability, timeout and rules for requests and denials. The API client checks the whole batch against the tools offered on that request. The executor parses the arguments again and checks the current permissions.
 5. Resolves the model context window using the top-level `context_window` override first, then exact `context.model_windows` provider/model overrides, or a visibly assumed 128,000-token default for every model; there is no built-in per-model table. It reserves 8,192 output tokens, 2,048 tool tokens, and 5% safety headroom. Each request is budgeted from its own estimate; provider-reported prompt usage is shown in the footer but does not change the budget.
 6. Spawns background context preparation, followed by `ApiClient::stream_request`, with a bounded 64-event stream channel and a separate bounded context-update channel. The UI stays responsive during summarization and `Esc` aborts the entire task. Configured reasoning effort remains attached to ordinary agent requests and their retries.
 
@@ -188,46 +207,75 @@ When the progress channel closes, the app polls the request task until it finish
 
 The model-facing tool registry contains seven tools: `read_file`, `write_file`, `edit_file`, `list_files`, `bash`, `web_search`, and `fetch_url`. `ToolKind` maps them to read, write, edit, shell, or web capabilities. The backend passes the tool names, descriptions and parameter schemas to `genai` for conversion to the selected protocol. Anthropic requests use `chattui_web_search` because the SDK reserves `web_search` for hosted search. chatTUI restores the local name before validation, approval and storage.
 
-Before execution, the app checks that agent tools are still enabled and that a target exists. Web calls also pass web-access checks and strict local argument/URL parsing before they can be shown for approval. The executor repeats capability checks, parses JSON strictly, and refuses unknown tool names. Approval does not override a mode that forbids a capability: for `ask-before-*` modes it changes only that approved call's execution copy into the corresponding allowing mode.
+`Sandbox::decision` returns `Allow`, `Ask` or `Deny(reason)`. The same policy controls tool discovery, approval and execution. All rows require the agent, an enabled sandbox and an explicitly selected workspace. Forbidden tools are omitted. An unadvertised tool, an unknown field or malformed arguments fail validation before any tool in that batch executes. The executor also refuses invalid individual calls.
 
-Approval rules:
+| Action | Read Only | Ask First | Auto |
+| --- | --- | --- | --- |
+| Read or list permitted files | Allow | Allow | Allow |
+| Write or edit permitted files | Deny | Ask | Allow |
+| Protected offline shell | Deny | Ask | Allow |
+| Protected shell with network requested | Deny | Ask once | Ask once |
+| Enabled web request | Deny | Ask once | Ask once |
+| Full Access with explicit network request | Deny | Ask once | Ask once |
+| Forbidden file access | Deny | Deny | Deny |
 
-| Tool class | Approval behavior |
-| --- | --- |
-| Local reads (`read_file`, `list_files`) | Never prompt. |
-| Writes, edits, shell | `/approve manual` prompts when the configured mode permits that capability. An `ask-before-*` mode prompts for its named kind even when manual approval is off. A forbidden kind is denied without prompting. |
-| Web (`fetch_url`, `web_search`) | Every request requires an explicit `y`, independent of manual mode. Web is never granted unattended by a permission mode. Read-only mode disables web access. |
+A worker returns a pending `Approval` for an action needing review. The round pauses while the UI stays interactive. A file card shows the resolved relative path and a single diff hunk with common leading and trailing lines trimmed. The shell card shows the exact command, working directory, possible changes and any network scope. A web card shows the receiving host and full outgoing query or URL. Escapes reveal tabs, line endings, terminal controls and invisible direction overrides. Ordinary joining characters used in Persian and emoji are preserved.
 
-An approval prompt parks the tool round without blocking redraws or input. `y` and `n` are accepted only on an unmodified key press; repeats and chords do not answer. Tab pages through long URL/query/shell command text. Characters that are invisible or reorder text (zero-width spaces, bidi controls, tag characters, Hangul fillers, BOM) are shown as `\u{…}` and tabs as `\t`, so the card shows what will actually run; ZWNJ and ZWJ are kept for Persian, Arabic and emoji text. Calls in a round run sequentially in model order, each on a Tokio task; the terminal loop polls task completion. Every result, including permission errors and user denials, is appended as a tool message so the next model request sees the outcome.
+Press `y` once to allow that action, `n` to deny it and continue, `Tab` to page through the card, or `Esc` to interrupt. Only plain press events answer. Releases, reported repeats and modified approval keys are ignored. A terminal that reports held keys as separate presses cannot distinguish them from intentional presses. Below 16 columns or 3 rows the UI asks for a resize and ignores positive answers until a review is visible.
+
+A positive answer consumes the pending request. Execution checks the original tool call including ID, arguments and signature, canonical workspace, mode, requested access and current policy. A changed file or resolved target requires another review. An invalid edit fails without writing. In Ask First, `f` on `edit_file` grants further edits to that resolved path after a successful edit. Full replacements, other files, commands, network and web keep their own rules. Grants live only in memory and expire on conversation or workspace changes, mode changes, agent disable or restart. No approved call upgrades the sandbox mode.
 
 ### Local file tools
 
 `Sandbox::set_target` expands `~`, requires an existing directory, and stores its canonical path. No process-CWD default is used. File paths are joined to that root (or checked as absolute paths), lexically normalized, and checked against the deepest existing canonical ancestor. Escapes via `..` and existing symlink targets are rejected. A symlink can still be changed between validation and I/O; this is an acknowledged race rather than a handle-relative filesystem guarantee.
 
-The sensitive-name policy applies to all workspace-relative components: dotenv-style names (`.env`, `.env.*`, `*.env`), common private-key file names/extensions, and Git internals. Reads of `.git/config` and `.git/credentials` are denied; all writes under `.git/` are denied. Extra case-insensitive exact names or dot-prefixed suffixes can be added in config. Directory listings omit sensitive names.
+The file policy checks both requested and resolved paths. Sensitive names include `.env`, `.env.*`, `*.env`, key material, configured case-insensitive names or suffixes and Git config or credentials. All writes within `.git` are denied. Private directories (`.chatTUI`, `.ssh`, `.aws` and `.gnupg`), Cargo credential files and their resolved home-directory targets are protected even when they overlap the workspace. Directory listings omit sensitive names. Unix file tools refuse to read or replace multiply linked files.
 
 | Operation | Behavior and limits |
 | --- | --- |
-| `read_file` | UTF-8 regular files up to 1 MiB. Returns numbered windows, default 250 lines and maximum 1000, from a 1-based offset. Individual displayed lines are clipped at 1000 characters; output is capped at 20,000 bytes. |
-| `write_file` | Creates parents, checks workspace containment again, and replaces atomically using a unique same-directory temporary file, flush/sync, and rename. No separate file-size limit applies. A 64 KiB buffer validates UTF-8 and counts lines in existing files before replacement. Link/non-file targets and multiply linked existing files are refused. |
-| `edit_file` | Limits both the original and replacement file to 1 MiB, requires a nonempty exact `old_string` appearing exactly once, applies one replacement, then uses the same atomic write path. |
-| `list_files` | Lists one directory, sorts entries, labels files/directories, hides sensitive names, and caps at 1000 entries and approximately 20,000 output bytes. |
+| `read_file` | UTF-8 regular files up to 1 MiB. Numbered windows default to 250 lines with a maximum of 1,000, starting at a 1-based offset. Lines are clipped at 1,000 characters and the output budget is 20,000 bytes. |
+| `write_file` | Creates parents and replaces a UTF-8 file within the tool batch limit. Ask First snapshots up to 8 MiB of existing content for review. Auto validates and counts old lines in 64 KiB chunks. |
+| `edit_file` | Original and resulting files must fit in 1 MiB. A nonempty exact `old_string` must occur once. |
+| `list_files` | One directory, sorted and labeled. At most 1,000 entries and approximately 20,000 output bytes. |
+
+Writes use a unique temporary file in the validated parent, sync its contents and rename it atomically. An edit or reviewed replacement compares the previous bytes or expected absence again just before rename. A late mismatch stops the write. This cannot eliminate a concurrent filesystem change between the last check and the operation.
 
 ### Shell tool
 
-On Unix, `bash` runs `sh -c` with the workspace as its working directory. It requires a target, `sandbox.allow_shell`, and a permission mode that allows shell. The process gets a filtered environment allowlist (including `PATH` and common build variables, excluding application API-key variables), null stdin, separate capped stdout/stderr readers, a dedicated process group, and a hard timeout. A blocking worker owns process creation, waiting, and process-group kill so the async UI remains responsive. Nonzero exit status is an error and keeps diagnostic stderr visible. A small denylist and sensitive-name command scan are advisory text checks, not shell-language security boundaries.
+`bash` runs a single `/bin/sh -c` invocation from the canonical workspace. Optional `network` defaults to `false`. A request for `true` requires a nonblank `reason` of at most 240 UTF-8 bytes. The combined review labels the model's explanation as untrusted and warns that the command and child processes can change files and contact any host. Approval covers that invocation only. No command text triggers network access or automatic replay. A short advisory check catches common destructive commands and explicit references to sensitive files. Shell syntax can evade this check.
 
-On non-Unix platforms, shell execution currently returns an unavailable error rather than starting an unsupervised process. On Linux, `os_isolation` controls additional kernel restrictions installed in the child immediately before `exec`:
-
-| Mode | Behavior |
+| `sandbox.os_isolation` | Behavior |
 | --- | --- |
-| `auto` | Independently attempt Landlock and seccomp. Applied layers remain active; missing layers are reported in shell output. If network is off and seccomp cannot be applied, refuse to run. |
-| `require` | Refuse to spawn unless both filesystem and syscall isolation apply. |
-| `off` | Do not apply kernel isolation. If shell networking is off, refuse to run because that setting could not be enforced. |
+| `auto` or `require` | Use the protected backend. Failed offline protection blocks all shell commands. A failure confined to the network-enabled variant leaves offline commands available. Permitted file tools remain usable. |
+| `off` | Full Access runs with the user's file and network privileges. Every invocation requires `network: true`, a reason and a separate Full Access confirmation, including in Auto. `/network off`, Read Only and disabled shell access each block it. File-tool restrictions remain active. |
+| Unknown value or unsupported operating system | Block shell execution. |
 
-Landlock leaves reads and execution allowed across the filesystem, but restricts filesystem modifications to the workspace and selected scratch roots: `/tmp`, `/dev/shm`, `$TMPDIR`, `$CARGO_HOME`, and `$CARGO_TARGET_DIR` when present. Specific device nodes get write-only access. Seccomp blocks listener/bind/accept operations and dangerous process/kernel operations; when shell networking is off it additionally blocks IP socket creation and network connect/send/receive calls. With networking enabled, IP and Unix sockets may be used (while bind/listen/accept remain denied). The syscall filter has verified tables for x86_64, little-endian AArch64, and little-endian ARM EABI; unsupported Linux architectures report the filter unavailable.
+The header distinguishes unchecked, available, blocked, disabled and Full Access states. `App::poll_shell` runs a bounded workspace check and two harmless `printf ready` probes on a blocking worker. Each variant gets a three-second deadline using the actual executable, options, environment and supervisor. The app retains only the capability result for that workspace, cancels stale probes and rechecks paths on each launch. Failures appear immediately. `/sandbox` shows backend diagnostics. Check the wrapper path, required options and namespace or profile support, then reselect the workspace. A wrapper failure never causes an unrestricted retry.
 
-These controls do not make the shell workspace-only. Shell reads outside the workspace remain possible by design. When networking is enabled, accessible Unix sockets can reach local services. Targeted same-user process signals remain possible. If isolation is off or unavailable, the command may run with broader process privileges; `auto` reports the missing protection, while `require` fails closed. The separate file tools have stronger workspace path checks, but those checks do not confine arbitrary shell syntax.
+The supervisor clears the environment, closes standard input with the null device, captures stdout and stderr separately and owns the process group until it has drained the pipes and reaped the child. It signals the group on cancellation or timeout. Command failures preserve exit status and diagnostics. Linux uses a separate Bubblewrap status pipe to distinguish wrapper startup from a nonzero command exit. The macOS launcher emits a marker from inside the profile before executing the original command. Full Access retains process supervision and restores `HOME`, `PATH`, `USER` and `LOGNAME`. An unrestricted program can escape ordinary process-group supervision.
+
+### Protected filesystem and platform requirements
+
+The launch check walks the project and Git metadata without following arbitrary directory symlinks. It excludes private paths, including resolved credentials under custom `CARGO_HOME`, rejects unsafe roots such as the home or shared temporary directory itself, and validates both pointers of a linked Git worktree. Existing Git directories, gitfiles and verified common metadata are read-only. Unsupported Git layouts, symlinked private or metadata paths, unreadable trees and checks exceeding the deadline can block the shell. Hard links are writable only when all names are in the writable project tree. Multiply linked metadata is masked, which can affect copies made with hard-linked Git objects. The scan adds work proportional to the tree size. It assumes other processes do not move paths or add mounts or links during setup.
+
+**Linux** requires `/usr/bin/bwrap` with user namespaces, nested user namespace disabling, file-descriptor binds, JSON status reporting and seccomp support. Protected launches use a new session, parent-death cleanup, private PID, IPC, user, UTS and mount namespaces, a matching private `/proc`, minimal `/dev` and a private network namespace offline. Workspace and Git source directories are bound by descriptor. Nested mounts in the workspace and external Git metadata are refused. `/tmp` and `/run/chattui` are private temporary filesystems. The latter is `HOME`. A project under `/tmp` is mounted at its original path inside private scratch space.
+
+Linux read-only system mounts cover `/bin`, `/lib`, `/lib64`, the `bin`, `lib`, `lib64`, `libexec` and `include` trees in `/usr`, `/usr/share/{locale,zoneinfo,git-core}` and `/etc/{alternatives,ld.so.cache,localtime,hosts}` where present. The network variant also exposes resolver configuration and public CA certificates. Kernel data visible through the private procfs and data in these system trees can still be read. Network approval permits connections to local services, including accessible Unix sockets. The retained seccomp input uses libc syscall constants for little-endian x86-64, AArch64 and ARM EABI. Other Linux ABIs fail closed.
+
+**macOS** requires `/usr/bin/sandbox-exec`. The deny-by-default Seatbelt profile receives canonical paths as separate literal parameters. It requests temporary storage in a private mode-0700 directory under `/private/tmp` and removes it on return. The profile allows system binaries and libraries, Apple system and developer toolchain trees, shared resources, selected system configuration and devices, plus outbound IP and DNS in the network variant. The macOS runtime behavior still needs verification on a Mac. Linux tests exercise parameter encoding and the shell launch marker only.
+
+Protected commands use a fixed system `PATH`, `LANG`, `GIT_OPTIONAL_LOCKS=0`, private home and temporary directories. No user toolchain, package cache, SSH agent, inherited Cargo target or other home or host temporary tree is added. Builds that depend on these, missing system resources, writable Git metadata or listeners may fail. The entire selected project and verified Git metadata remain readable apart from the explicit masks. This includes project secrets such as dotenv files, repository config and history that the separate file tools may refuse. Select a project with that scope in mind.
+
+### Linux protection changes
+
+| Earlier protection | Replacement and behavioral check | Remaining limits |
+| --- | --- | --- |
+| Landlock restricted creation, writes, deletion and, on newer ABIs, cross-directory links, renames and truncation. It allowed global reads and several writable host scratch directories. | A private mount tree exposes the workspace for writes, read-only system and Git mounts, minimal devices and temporary storage. Exercise create, replace, truncate and remove operations, synthetic credentials, Git inspection and scratch lifetime. | A workspace is trusted to contain project data. Any other readable files in it can be read by commands. Hard-link checks cover existing files. Concurrent external changes remain a risk. |
+| Seccomp denied ptrace, cross-process memory access, descriptor theft and broad signals. Targeted same-user signals were possible. | Keep those syscall denials. A private PID namespace and corresponding procfs separate host processes. Check visibility and signal 0 against a host PID, the broad signal rule, process exit and cancellation. | The command and its children share a PID namespace. |
+| Seccomp blocked new namespaces, setns, mount operations, pivot_root and chroot. | Drop capabilities, disable nested user namespaces and retain the namespace and mount filter including the clone3 fallback. Exercise unshare, clone and mount with a local helper. | Requires unprivileged namespace support and a compatible filter ABI. |
+| No new privileges and seccomp blocked module loading, kexec, BPF, perf, keyrings, swap, reboot, userfaultfd and io_uring. | Retain these denials in Bubblewrap's seccomp input. Check effective capabilities, no-new-privileges and harmless permission probes. | Trusts the kernel and system executables. Tests sample operations, without attempting privileged changes. |
+| Seccomp denied bind, listen and accept in both network modes. | Keep those rules and test listener creation during an approved network invocation. | Approved commands can still contact local services. |
+| Offline seccomp denied IP sockets and connect, send and receive operations, including connections to visible Unix sockets. | Add a private network namespace offline and retain the socket filter. Exercise local TCP and workspace Unix listeners before, during and after one network approval. | A network namespace alone cannot block filesystem sockets. An approved call and all its children have outbound access. |
 
 ### Web tools
 
@@ -268,13 +316,13 @@ User messages are saved before a request but a failed save does not stop ordinar
 
 The root layout (`ui::render`) renders a scrollable transcript above the bottom pane. The bottom pane can contain slash suggestions, a working/approval/thinking/retry status row, a growing composer, and a context footer. The footer shows the active model and configured reasoning effort on the left and the context summary on the right. A full-screen overlay takes precedence over the approval card; closing it reveals the pending approval again.
 
-Outside a drag, each drawn frame builds transcript rows from `Cell` values and the in-flight response, retaining only visible rows. A write cell keeps the call ID, path and line count so redraws avoid parsing the full file body. The process directory shown in the header is read once. Its header displays app version, provider/model, current process directory, and sandbox target state. User turns use a prompt prefix; assistant turns are parsed with `pulldown-cmark` and rendered as headings (H1/H2 underlined), paragraphs that keep single line breaks, bullet and numbered lists with nested indents, quotes, inline emphasis/strikethrough/code, links (label only), and code boxes exactly as wide as the transcript (tabs shown as four spaces). The copy-code overlay extracts code blocks with the same parser, so ``` and ~~~ fences and longer fences around nested ones are handled the same way in both. Long words are hard-split by terminal cells, never inside a grapheme. Errors, notices, tool calls, and tool results have compact distinct styles. Successful file-read results are hidden from the visible transcript because the model already receives them in context; errors retain several lines.
+Outside a drag, each drawn frame builds transcript rows from `Cell` values and the in-flight response, retaining only visible rows. A write cell keeps the call ID, path and line count so redraws avoid parsing the full file body. The header displays the version, provider, model, selected workspace or setup hint, effective mode and actual shell status. When the header scrolls away, a compact status above the footer prioritizes shell restrictions, then mode and folder as space permits. User turns use a prompt prefix; assistant turns are parsed with `pulldown-cmark` and rendered as headings (H1/H2 underlined), paragraphs that keep single line breaks, bullet and numbered lists with nested indents, quotes, inline emphasis/strikethrough/code, links (label only), and code boxes exactly as wide as the transcript (tabs shown as four spaces). The copy-code overlay extracts code blocks with the same parser, so ``` and ~~~ fences and longer fences around nested ones are handled the same way in both. Long words are hard-split by terminal cells, never inside a grapheme. Errors, notices, tool calls, and tool results have compact distinct styles. Successful file-read results are hidden from the visible transcript because the model already receives them in context; errors retain several lines.
 
 `ui::selection::Selection` belongs to the terminal loop. Each row records its selectable spans and whether it continues a wrapped line. Rendering and extraction walk the same visible grapheme cells. During a drag, the viewport stays fixed while the app continues receiving stream events. Reverse video marks the selection even with `NO_COLOR`. Releasing the left button copies in reading order, joins soft wraps and excludes prompt gutters, code borders and generated padding. Clicks and blank selections do nothing. Keys, paste, scrolling, resize, focus loss, overlays and approvals cancel a drag. A drag must start in the transcript.
 
 Reasoning arrives from providers as its own stream event and is kept in a separate buffer, so the answer text is never searched for tags. Local reasoning models that write `<think>…</think>` at the very start of their answer are handled too: only leading blocks count as reasoning, and a `<think>` later in an answer stays plain text. A live block animates and shows only a short tail; completed blocks collapse to a "Thought for 12 seconds", "Thought for 2 minutes 5 seconds" or "Thought for 1 hour 15 minutes" summary, timed from the first reasoning token until the answer starts (or until the turn ends) and saved with the message as `reasoning_secs`; chats saved before 0.2.18 have no time and show just "Thought". `Ctrl+R` toggles completed blocks. The status row shows only `Thinking (elapsed • esc to interrupt)`, without the reasoning text.
 
-Overlays cover shortcuts, conversation history, code blocks, model catalog, providers, reasoning effort, and approval. They render as centered cards over the current screen; opening one gives it keyboard priority until it closes. The effort card displays all seven choices and marks the current configured value as active. History can select and delete sessions; deleting needs `d` twice on the same row. Code blocks can be extracted from completed and in-flight assistant text. Selections and code blocks share a clipboard worker with per-command and total time budgets. When no native clipboard program succeeds, or over SSH, the terminal loop sends OSC 52 for up to 100,000 bytes with tmux/screen wrappers when needed. This fallback is unverified. Selection feedback expires from the footer after three seconds. Code copies keep their transcript notices. A non-empty `NO_COLOR` environment variable removes all colours from the drawn screen.
+Overlays cover shortcuts, conversation history, code blocks, model catalog, providers, reasoning effort, permissions, and approval. They render as centered cards over the current screen; opening one gives it keyboard priority until it closes. The effort card displays all seven choices and marks the current configured value as active. History can select and delete sessions; deleting needs `d` twice on the same row. Code blocks can be extracted from completed and in-flight assistant text. Selections and code blocks share a clipboard worker with per-command and total time budgets. When no native clipboard program succeeds, or over SSH, the terminal loop sends OSC 52 for up to 100,000 bytes with tmux/screen wrappers when needed. This fallback is unverified. Selection feedback expires from the footer after three seconds. Code copies keep their transcript notices. A non-empty `NO_COLOR` environment variable removes all colours from the drawn screen.
 
 Shared UI helpers use grapheme-aware terminal cell widths, wrapping, clipping, borders, and elapsed-time formatting so non-ASCII text and narrow terminals fit the layout.
 
@@ -294,11 +342,11 @@ Shared UI helpers use grapheme-aware terminal cell widths, wrapping, clipping, b
 | Web body/output | 512 KiB body, 12 KiB returned text, 15-second end-to-end deadline. |
 | Shell | 300-second default hard timeout, at least one second after configuration clamping; Unix process group is killed at timeout. |
 
-The API stream intentionally has no fixed total duration if it continues making progress. The app does not manage API keys in an OS keychain or confine shell reads to the selected workspace.
+The API stream intentionally has no fixed total duration if it continues making progress. API keys are outside an OS keychain. Protected shell reads include the platform resources listed above. Full Access permits any read available to the user.
 
 ## Build and test shape
 
-This is the `chat-tui` `0.2.21` Rust 2021 Cargo binary. `Cargo.toml` declares Tokio, genai, reqwest with Rustls, crossterm, ratatui, serde/serde_json, HTML parsing, Markdown parsing (`pulldown-cmark`, without its default features), Unicode width/segmentation, and supporting libraries. Provider HTTP uses Rustls rather than a system OpenSSL backend. The release profile enables LTO, one codegen unit, and symbol stripping; panics unwind. Tests are colocated with modules under `#[cfg(test)]`; they exercise the state machine, the genai integration, history, sandbox behavior, terminal rendering, and Linux isolation paths. The `http` dev dependency supports in-memory HTTP response tests for web handling.
+This is the `chat-tui` `0.2.23` Rust 2021 Cargo binary. `Cargo.toml` declares Tokio, genai, reqwest with Rustls, crossterm, ratatui, serde/serde_json, HTML parsing, Markdown parsing (`pulldown-cmark`, without its default features), Unicode width/segmentation, and supporting libraries. Provider HTTP uses Rustls rather than a system OpenSSL backend. The release profile enables LTO, one codegen unit, and symbol stripping; panics unwind. Tests are colocated with modules under `#[cfg(test)]`; they exercise the state machine, the genai integration, history, sandbox behavior, terminal rendering, and Linux isolation paths. The Linux behavior tests require a working Bubblewrap setup, a C compiler, Git and Python 3. Socket checks use local listeners and synthetic fixtures. The `http` dev dependency supports in-memory HTTP response tests for web handling.
 
 Reasoning regression tests cover Esc priority, task abortion and queued-event disposal, preservation of reasoning and partial answers, repeated interruption, and reasoning-only completion/error paths. Replay tests check omission of empty assistant turns while retaining tool calls, signatures, and literal user/tool content. Ratatui `TestBackend` assertions exercise interruption followed by transcript reconstruction, confirm that the live thinking indicator disappears, and verify default collapse and the `Ctrl+R` expansion preference.
 
@@ -321,9 +369,18 @@ Reasoning regression tests cover Esc priority, task abortion and queued-event di
 | `src/api/providers/genai/` | Chat and summary requests, model discovery, stream checks and tool replay. |
 | `src/tools/mod.rs` | Tool registry and parameter schemas. |
 | `src/tools/web/` | URL/search validation, public DNS pinning, HTTPS transport, HTML/text extraction, Bing search. |
-| `src/sandbox/permissions.rs` | Capability classes and configured permission modes. |
-| `src/sandbox/mod.rs`, `src/sandbox/os_isolation.rs` | Workspace tools, file/process controls, shell supervision, Landlock and seccomp. |
+| `src/sandbox/permissions.rs`, `src/sandbox/review.rs` | Capability decisions, review snapshots, approval binding and dispatch. |
+| `src/sandbox/mod.rs` | Workspace tools, grants, path controls and shell supervision. |
+| `src/sandbox/os_isolation.rs`, `src/sandbox/os_isolation/` | Per-workspace probes, path inspection, Bubblewrap, seccomp and Seatbelt launchers. |
 | `src/session/manager.rs` | Session model, loading, quarantine, atomic history save. |
+| `src/session/mod.rs` | Session manager module boundary. |
+| `src/ui/mod.rs` | Root layout and color policy. |
+| `src/ui/composer.rs` | Slash popup, prompt rendering, cursor placement and context footer. |
+| `src/ui/markdown.rs` | Markdown-to-terminal-line rendering. |
+| `src/ui/overlay.rs` | Centered overlay cards and approval review layout. |
 | `src/ui/selection.rs` | Visible rows, drag state, highlighting and grapheme-aware copy extraction. |
-| `src/ui/` | Screen layout, composer, transcript, markdown, reasoning/status rows, overlays, theme helpers. |
+| `src/ui/status.rs` | Working, retry and workspace status rows. |
+| `src/ui/theme.rs` | Shared palette and style helpers. |
+| `src/ui/thinking.rs` | Live and completed reasoning block rendering. |
+| `src/ui/transcript.rs` | Transcript row construction, wrapping and scrollback visibility. |
 | `src/code.rs`, `src/clipboard.rs` | Fenced-code extraction and clipboard fallbacks. |

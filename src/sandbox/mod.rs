@@ -1,67 +1,19 @@
-//! Workspace-scoped tool execution for agent mode.
-//!
-//! ## Security model — read this before trusting any of it
-//!
-//! Two independent layers protect shell commands, and both are documented
-//! here with their real limits:
-//!
-//! 1. **Application-level restrictions** (always active):
-//!    - The file tools (`read_file`, `write_file`, `edit_file`, `list_files`)
-//!      resolve every path against the workspace root and refuse paths that
-//!      escape it (directly, via `..`, or via symlinks) as well as sensitive
-//!      files. These checks live in this process: a path validated here can
-//!      still be swapped for a symlink between validation and I/O (TOCTOU),
-//!      which only OS primitives such as `openat2` could close portably.
-//!    - The permission layer ([`permissions::PermissionMode`]) gates which
-//!      tool *classes* may run at all.
-//!    - `bash` refuses commands that *name* sensitive files and keeps a tiny
-//!      advisory denylist — both are string scans and both are trivially
-//!      bypassable; they are foot-gun guards, never security controls.
-//!
-//! 2. **Kernel-level isolation for shell commands** (Linux, enabled by
-//!    default via `os_isolation: auto`; see [`os_isolation`]): before the
-//!    shell is spawned on a dedicated worker thread, the thread receives
-//!    Landlock filesystem rules (reads everywhere, writes only under the
-//!    workspace plus a small set of scratch roots) and a seccomp-bpf filter
-//!    (optional network restrictions, ptrace/process-injection, kernel-module
-//!    loading,
-//!    namespace/mount tricks, io_uring, the all-process `kill(-1)`, and
-//!    more are denied). The two facilities are applied **independently**
-//!    (one being unavailable on a kernel does not silently remove the
-//!    other), the shell inherits whatever applied, and it cannot remove
-//!    it. When a facility is unavailable, `auto` mode says exactly which
-//!    one in the tool output and `require` mode refuses to run — the
-//!    fallback is never silent.
-//!
-//!    Limits that remain even with isolation active, by design: reads
-//!    outside the workspace are still possible (toolchains must read system
-//!    files, so secret-*read* protection stays an application policy);
-//!    Unix socket connections are allowed when networking is enabled; `/tmp`,
-//!    `$TMPDIR`,
-//!    `/dev/shm`, `$CARGO_HOME` and `$CARGO_TARGET_DIR` are writable;
-//!    *targeted* signals (`kill <pid>`, `pkill`, `pidfd_send_signal`) can
-//!    still reach same-uid processes including this session — an inherent
-//!    limit of unprivileged same-uid sandboxing (only the all-process
-//!    `kill(-1)` is denied, see below); and like every software sandbox
-//!    this trusts the kernel.
-//!
-//! On platforms or configurations where kernel isolation is off, `bash` is
-//! *not* confined at all: a command runs with the full privileges of the
-//! chatTUI process and can read or write any file the user can, reach the
-//! network, and spawn arbitrary child processes. Describe the system as
-//! **workspace-restricted tool execution** — never as a sandbox — unless
-//! kernel isolation is verified active.
+//! Workspace file tools, scoped approvals and supervised shell execution.
+//! Protected commands require the OS wrapper. Only an explicit Full Access
+//! request can use the unwrapped shell, and only after one-command approval.
 
 pub mod os_isolation;
 pub mod permissions;
+mod review;
 
+pub use review::{Approval, Review, ToolOutcome};
+
+#[cfg(test)]
 use crate::api::types::ToolCall;
-use crate::sandbox::os_isolation::OsIsolation;
-use crate::sandbox::permissions::{authorize, PermissionMode, ToolKind};
-use crate::tools::web::WebRequest;
+use crate::sandbox::os_isolation::{OsIsolation, ShellStatus};
+use crate::sandbox::permissions::PermissionMode;
 use anyhow::{anyhow, ensure, Context, Result};
-use serde_json::Value;
-use std::ffi::OsStr;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
@@ -93,7 +45,6 @@ const MAX_LINE_DISPLAY_CHARS: usize = 1_000;
 pub struct SandboxConfig {
     pub enabled: bool,
     pub workspace_root: PathBuf,
-    pub auto_approve: bool,
     pub allow_shell: bool,
     pub max_file_size: usize, // bytes for read_file and edit_file
     /// Hard timeout for the `bash` tool; enforced by killing the command's
@@ -101,9 +52,6 @@ pub struct SandboxConfig {
     pub shell_timeout: Duration,
     /// Application-level permission mode (see [`permissions`]).
     pub permission_mode: PermissionMode,
-    /// When to apply kernel-level isolation (Landlock filesystem
-    /// confinement + seccomp syscall filter) to shell commands. See
-    /// [`os_isolation`] for the exact guarantees and limits.
     pub os_isolation: OsIsolation,
     /// Extra sensitive file names/suffixes (from config.json) appended to
     /// the built-in sensitive-file policy. An entry starting with `.` is a
@@ -117,11 +65,10 @@ impl Default for SandboxConfig {
             enabled: true,
             // Empty means unset: never fall back to process cwd / this crate.
             workspace_root: PathBuf::new(),
-            auto_approve: true,
             allow_shell: true,
             max_file_size: 1024 * 1024, // 1MB
             shell_timeout: Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS),
-            permission_mode: PermissionMode::FullAuto,
+            permission_mode: PermissionMode::Ask,
             os_isolation: OsIsolation::Auto,
             extra_sensitive_names: Vec::new(),
         }
@@ -142,18 +89,79 @@ impl SandboxConfig {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     pub config: SandboxConfig,
-    /// Runtime-only opt-in. `/web` never changes config.json.
+    pub agent_enabled: bool,
     pub web_enabled: bool,
-    /// Shell networking for this run; toggled with /network.
-    pub network_enabled: bool,
+    /// Whether a model may ask for network access. No command inherits it.
+    pub network_requests: bool,
+    pub shell: ShellStatus,
+    configured_mode: PermissionMode,
+    edit_grants: HashSet<PathBuf>,
 }
 
 impl Sandbox {
     pub fn new(config: SandboxConfig) -> Self {
         Self {
+            shell: config.os_isolation.initial_status(),
+            configured_mode: config.permission_mode,
             config,
+            agent_enabled: true,
             web_enabled: false,
-            network_enabled: true,
+            network_requests: true,
+            edit_grants: HashSet::new(),
+        }
+    }
+
+    pub fn reset_chat(&mut self) {
+        self.config.permission_mode = self.configured_mode;
+        self.edit_grants.clear();
+    }
+
+    pub fn set_mode(&mut self, mode: PermissionMode) {
+        if self.config.permission_mode != mode {
+            self.edit_grants.clear();
+            self.config.permission_mode = mode;
+        }
+    }
+
+    pub fn toggle_agent(&mut self) {
+        self.agent_enabled = !self.agent_enabled;
+        self.edit_grants.clear();
+    }
+
+    pub fn grant_edits(&mut self, path: PathBuf) {
+        self.edit_grants.insert(path);
+    }
+
+    pub fn network_available(&self) -> bool {
+        !matches!(
+            self.decision(permissions::ToolKind::Shell, true),
+            permissions::Decision::Deny(_)
+        )
+    }
+
+    pub fn shell_label(&self) -> &'static str {
+        if !self.config.enabled {
+            return "Sandbox disabled · all tools off";
+        }
+        if !self.agent_enabled {
+            return "Agent off · all tools off";
+        }
+        if !self.has_target() {
+            return "All tools off";
+        }
+        if !self.config.allow_shell {
+            return "Shell disabled by config";
+        }
+        if self.config.permission_mode == PermissionMode::ReadOnly {
+            return "Shell disabled";
+        }
+        match &self.shell {
+            ShellStatus::Unchecked => "Shell unchecked",
+            ShellStatus::Blocked(_) => "Shell blocked",
+            ShellStatus::FullAccess if !self.network_requests => "Shell blocked by /network off",
+            ShellStatus::FullAccess => "Full Access · ask every time",
+            ShellStatus::Available { .. } if self.network_available() => "Shell offline by default",
+            ShellStatus::Available { .. } => "Shell offline only",
         }
     }
 
@@ -177,7 +185,20 @@ impl Sandbox {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("resolving target {}", path.display()))?;
-        self.config.workspace_root = canonical.clone();
+        if self.config.workspace_root != canonical {
+            self.reset_chat();
+            self.shell = self.config.os_isolation.initial_status();
+            self.config.workspace_root = canonical.clone();
+        } else if matches!(
+            self.shell,
+            ShellStatus::Blocked(_)
+                | ShellStatus::Available {
+                    network_error: Some(_)
+                }
+        ) {
+            // An explicit reselection can retry setup, never a command.
+            self.shell = self.config.os_isolation.initial_status();
+        }
         Ok(canonical)
     }
 
@@ -193,14 +214,13 @@ impl Sandbox {
     ///
     /// Remaining gap (documented, not solvable portably here): a symlink can
     /// appear *between* this check and the actual I/O (TOCTOU).
-    pub fn resolve_path(&self, user_path: &str) -> Result<PathBuf> {
+    fn resolve_path(&self, user_path: &str, access: Access) -> Result<PathBuf> {
         if !self.has_target() {
             return Err(anyhow!(
                 "no target directory set — use /sandbox <path> or --sandbox <path>"
             ));
         }
-        let user_path = user_path.trim();
-        if user_path.is_empty() {
+        if user_path.trim().is_empty() {
             return Err(anyhow!("empty path"));
         }
         if user_path.contains('\0') {
@@ -233,6 +253,18 @@ impl Sandbox {
         if !resolved.starts_with(&root) {
             return Err(anyhow!("path escapes workspace via symlink: {}", user_path));
         }
+        // Check both the name the model supplied and the link target. A
+        // sensitive name must not become available by resolving a symlink.
+        self.check_access(&normalized, access)?;
+        if normalized != resolved {
+            self.check_access(&resolved, access)?;
+        }
+        ensure!(
+            !private_roots()
+                .iter()
+                .any(|path| resolved.starts_with(path)),
+            "access to private files denied"
+        );
         Ok(resolved)
     }
 
@@ -240,11 +272,22 @@ impl Sandbox {
     /// workspace-resolved). Every workspace-relative component is checked,
     /// so `secrets/.env` and `backup/.git/hooks/x` are caught, not just the
     /// final file name.
-    pub fn check_access(&self, path: &Path, access: Access) -> Result<()> {
+    fn check_access(&self, path: &Path, access: Access) -> Result<()> {
         let relative = path
             .strip_prefix(&self.config.workspace_root)
             .unwrap_or(path);
-        let mut inside_git = false;
+        ensure!(
+            !path.ancestors().any(private_path),
+            "access to private files denied"
+        );
+        let mut inside_git = self
+            .config
+            .workspace_root
+            .ancestors()
+            .any(|p| p.ends_with(".git"));
+        if inside_git && access == Access::Write {
+            return Err(anyhow!("writes inside .git/ are denied"));
+        }
         for component in relative.components() {
             let name = component.as_os_str().to_string_lossy();
             if name == ".git" {
@@ -277,13 +320,19 @@ impl Sandbox {
     /// 1-based `offset`. The output is numbered lines with a header that
     /// says which range of the file was served, so large files are read in
     /// chunks instead of flooding the conversation context.
-    pub async fn read_file(&self, path: &str, offset: usize, limit: usize) -> Result<String> {
-        self.authorize(ToolKind::Read)?;
-        let full = self.resolve_path(path)?;
-        self.check_access(&full, Access::Read)?;
+    async fn read_file(&self, path: &str, offset: usize, limit: usize) -> Result<String> {
+        let full = self.resolve_path(path, Access::Read)?;
         let metadata = fs::metadata(&full).await.context("file not found")?;
         if !metadata.is_file() {
             return Err(anyhow!("not a file: {}", path));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                metadata.nlink() == 1,
+                "refusing to read a multiply linked file"
+            );
         }
         if metadata.len() > self.config.max_file_size as u64 {
             return Err(anyhow!(
@@ -337,60 +386,6 @@ impl Sandbox {
         Ok(out)
     }
 
-    pub async fn write_file(&self, path: &str, content: &str) -> Result<String> {
-        self.authorize(ToolKind::Write)?;
-        let full = self.resolve_path(path)?;
-        self.check_access(&full, Access::Write)?;
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).await.context("creating parent dirs")?;
-            self.check_parent(parent)?;
-        }
-        let old_lines = match fs::metadata(&full).await {
-            Ok(metadata) if metadata.is_file() => {
-                count_file_lines(&full).await.context("reading old file")?
-            }
-            Ok(_) => return Err(anyhow!("not a file: {path}")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error).context("checking old file"),
-        };
-        let new_lines = content.lines().count();
-        self.atomic_write_file(full, content.to_string()).await?;
-        if old_lines > 0 {
-            Ok(format!("wrote {path} (+{new_lines} -{old_lines})"))
-        } else {
-            Ok(format!("wrote {path} (+{new_lines})"))
-        }
-    }
-
-    pub async fn edit_file(
-        &self,
-        path: &str,
-        old_string: &str,
-        new_string: &str,
-    ) -> Result<String> {
-        self.authorize(ToolKind::Edit)?;
-        let full = self.resolve_path(path)?;
-        self.check_access(&full, Access::Write)?;
-        let current = read_limited_file(&full, self.config.max_file_size)
-            .await.context("reading file for edit")?;
-        if old_string.is_empty() || !current.contains(old_string) {
-            return Err(anyhow!("old_string not found in file"));
-        }
-        let count = current.matches(old_string).count();
-        if count > 1 {
-            return Err(anyhow!(
-                "old_string appears {} times, must be unique for safe edit",
-                count
-            ));
-        }
-        let new_content = current.replacen(old_string, new_string, 1);
-        self.ensure_content_size(&new_content)?;
-        let removed = old_string.lines().count();
-        let added = new_string.lines().count();
-        self.atomic_write_file(full, new_content).await?;
-        Ok(format!("edited {path} (+{added} -{removed})"))
-    }
-
     fn ensure_content_size(&self, content: &str) -> Result<()> {
         if content.len() > self.config.max_file_size {
             return Err(anyhow!("file content too large ({} bytes > {} limit)",
@@ -407,20 +402,27 @@ impl Sandbox {
         Ok(())
     }
 
-    async fn atomic_write_file(&self, path: PathBuf, content: String) -> Result<()> {
+    async fn atomic_write_file(
+        &self,
+        path: PathBuf,
+        content: String,
+        expected: Option<Option<String>>,
+    ) -> Result<()> {
         let workspace = self.config.workspace_root.clone();
         // A complete write/flush/rename operation on one worker cannot be
         // cancelled halfway through by dropping a Tokio filesystem future.
         // The UI waits for its result on interruption before changing chats.
-        tokio::task::spawn_blocking(move || atomic_write_file(&path, content.as_bytes(), &workspace))
-            .await.context("file writer failed")?
+        tokio::task::spawn_blocking(move || {
+            atomic_write_file(&path, content.as_bytes(), &workspace, expected)
+        })
+        .await
+        .context("file writer failed")?
     }
 
-    pub async fn list_files(&self, path: &str) -> Result<String> {
-        self.authorize(ToolKind::Read)?;
+    async fn list_files(&self, path: &str) -> Result<String> {
         let dir_path = if path.trim().is_empty() { "." } else { path };
-        let full = self.resolve_path(dir_path)?;
-        self.check_access(&full, Access::Read)?;
+        let full = self.resolve_path(dir_path, Access::Read)?;
+        let private = private_roots();
         let metadata = fs::metadata(&full).await.context("path not found")?;
         if !metadata.is_dir() {
             return Err(anyhow!("not a directory: {}", dir_path));
@@ -435,7 +437,9 @@ impl Sandbox {
             }
             let name = entry.file_name().to_string_lossy().to_string();
             // Keep the sensitive-file inventory out of directory listings.
-            if is_sensitive_name(&name, &self.config.extra_sensitive_names) {
+            if self.check_access(&entry.path(), Access::Read).is_err()
+                || private.contains(&entry.path())
+            {
                 continue;
             }
             let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
@@ -457,61 +461,32 @@ impl Sandbox {
         }
     }
 
-    /// Run a shell command. **Read the module docs first.** What this method
-    /// actually guarantees:
-    /// - the workspace root is the command's current directory (cwd only);
-    /// - the command runs in its own process group and is killed — group
-    ///   included — when the configured timeout expires;
-    /// - the environment is reduced to [`ENV_ALLOWLIST`], so API keys and
-    ///   other credentials are not inherited;
-    /// - commands that name sensitive files are refused (best effort);
-    /// - **kernel-level isolation when available and enabled** (Linux,
-    ///   `os_isolation` != off): the command cannot modify files outside the
-    ///   workspace/scratch roots, open network connections when networking is
-    ///   off, ptrace other processes, load kernel modules, create namespaces or mounts, or
-    ///   signal every process on the machine (`kill(-1)`) — enforced by the
-    ///   kernel, not by command inspection. The restrictions are installed
-    ///   in the forked child just before exec (see
-    ///   [`os_isolation::confine_in_child`]), so the shell never runs
-    ///   unconfined, and each facility is enforced independently of the
-    ///   other. When the kernel lacks a facility, `auto` mode warns; if
-    ///   network is off and syscall isolation is unavailable, it refuses to
-    ///   run. `require` mode refuses if either facility is unavailable; neither
-    ///   pretends the command was confined, and neither can panic the worker.
-    #[cfg(test)]
-    pub async fn bash(&self, command: &str) -> Result<String> {
-        self.bash_cancellable(command, Arc::new(AtomicBool::new(false))).await
-    }
-
-    async fn bash_cancellable(&self, command: &str, cancel: Arc<AtomicBool>) -> Result<String> {
-        let cmd = self.prepare_shell(command)?;
+    async fn bash_cancellable(
+        &self,
+        cmd: String,
+        network: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<String> {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("command interrupted before it started"));
         }
         #[cfg(unix)]
         {
             let workspace = self.config.workspace_root.clone();
-            let roots = os_isolation::writable_roots(&workspace);
             let isolation = self.config.os_isolation;
-            let network_enabled = self.network_enabled;
-            let cmd = cmd.to_owned();
             let timeout = self.config.effective_shell_timeout();
             // The worker alone owns spawn, process-group signals and wait.
             // Dropping this future sets the flag even when the Tokio task is
             // aborted; it cannot miss a PID publication between threads.
             let mut cancel_on_drop = CancelOnDrop(Some(cancel.clone()));
             let joined = tokio::task::spawn_blocking(move || {
-                run_shell_process(
-                    &cmd, &workspace, isolation, network_enabled, &roots, &cancel, timeout,
-                )
+                os_isolation::run(&cmd, &workspace, isolation, network, &cancel, timeout)
             })
             .await;
             // The worker is done: the flag is shared by the whole tool
             // round, so a normal finish must not cancel the calls after it.
             cancel_on_drop.0 = None;
-            let outcome = joined
-                .context("shell worker failed")?
-                .map_err(|message| anyhow!("{message}"))?;
+            let outcome = joined.context("shell worker failed")??;
             let text = format_shell_parts(
                 &outcome.stdout,
                 &outcome.stderr,
@@ -525,7 +500,7 @@ impl Sandbox {
         }
         #[cfg(not(unix))]
         {
-            let _ = cmd;
+            let _ = (cmd, network);
             // Windows has no process-group supervision or kernel isolation
             // in this backend. Never run a model-generated shell command
             // with inherited credentials and an unenforced `require` flag.
@@ -535,24 +510,7 @@ impl Sandbox {
         }
     }
 
-    /// Shared pre-flight checks for shell execution; returns the trimmed
-    /// command on success.
-    fn prepare_shell<'a>(&self, command: &'a str) -> Result<&'a str> {
-        if !self.has_target() {
-            return Err(anyhow!(
-                "no target directory set — use /sandbox <path> or --sandbox <path>"
-            ));
-        }
-        if !self.config.allow_shell {
-            return Err(anyhow!(
-                "shell execution disabled in config (sandbox.allow_shell = false)"
-            ));
-        }
-        self.authorize(ToolKind::Shell)?;
-        let cmd = command.trim();
-        if cmd.is_empty() {
-            return Err(anyhow!("empty command"));
-        }
+    fn prepare_shell(&self, cmd: &str) -> Result<()> {
         // Advisory only — a foot-gun guard, NOT a security boundary.
         let lower = cmd.to_ascii_lowercase();
         for blocked in ADVISORY_BLOCKED {
@@ -567,7 +525,7 @@ impl Sandbox {
                 reference
             ));
         }
-        Ok(cmd)
+        Ok(())
     }
 
     /// Best-effort scan: refuse commands that *name* a sensitive file.
@@ -595,134 +553,49 @@ impl Sandbox {
         None
     }
 
-    /// Refuse `kind` unless the configured permission mode allows it.
-    pub fn authorize(&self, kind: ToolKind) -> Result<()> {
-        authorize(self.config.permission_mode, kind)
-    }
-
-    /// A separate, opt-in capability. Never widen the shell's syscall policy
-    /// or mistake a network disclosure for a local read.
-    pub fn check_web_access(&self) -> Result<()> {
-        ensure!(
-            self.web_enabled,
-            "web tools are disabled — use /web to enable them"
-        );
-        ensure!(
-            self.config.enabled && self.has_target(),
-            "web tools need an enabled sandbox and a target set with /sandbox <dir>"
-        );
-        ensure!(
-            self.config.permission_mode.asks(ToolKind::Web),
-            "permission denied: read-only mode does not allow web requests"
-        );
-        Ok(())
-    }
-
-    /// Execute a ToolCall by name, after the permission layer approves the
-    /// tool's capability class.
-    #[cfg(test)]
-    pub async fn execute_tool(&self, tool_call: &ToolCall) -> Result<String> {
-        self.execute_tool_cancellable(tool_call, false, Arc::new(AtomicBool::new(false)))
-            .await
-    }
-
-    pub(crate) async fn execute_tool_cancellable(
-        &self,
-        tool_call: &ToolCall,
-        approved: bool,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<String> {
-        if ToolKind::from_tool_name(&tool_call.name) == Some(ToolKind::Web) {
-            self.check_web_access()?;
-            ensure!(
-                approved,
-                "permission denied: each web request requires user approval"
-            );
-            ensure!(
-                !cancel.load(Ordering::SeqCst),
-                "web request interrupted before it started"
-            );
-            return WebRequest::parse(&tool_call.name, &tool_call.arguments)?
-                .run()
-                .await;
-        }
-        let mut sandbox = self.clone();
-        if approved {
-            sandbox.config.permission_mode = sandbox.config.permission_mode.approved();
-        }
-        sandbox.execute_tool_inner(tool_call, cancel).await
-    }
-
-    async fn execute_tool_inner(&self, tool_call: &ToolCall, cancel: Arc<AtomicBool>) -> Result<String> {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("tool interrupted before it started"));
-        }
-        let kind = ToolKind::from_tool_name(&tool_call.name)
-            .ok_or_else(|| anyhow!("unknown tool: {}", tool_call.name))?;
-        self.authorize(kind)?;
-        let args: Value = serde_json::from_str(&tool_call.arguments)
-            .context("invalid or truncated JSON arguments — tool did not run")?;
-        match tool_call.name.as_str() {
-            "read_file" => {
-                let path = args["path"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing path"))?;
-                let offset = args["offset"].as_u64().map(|v| v as usize).unwrap_or(1);
-                let limit = args["limit"]
-                    .as_u64()
-                    .map(|v| v as usize)
-                    .unwrap_or(DEFAULT_READ_LIMIT);
-                self.read_file(path, offset, limit).await
-            }
-            "write_file" => {
-                let path = args["path"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing path"))?;
-                let content = args["content"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing content"))?;
-                self.write_file(path, content).await
-            }
-            "edit_file" => {
-                let path = args["path"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing path"))?;
-                let old = args["old_string"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing old_string"))?;
-                let new = args["new_string"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing new_string"))?;
-                self.edit_file(path, old, new).await
-            }
-            "list_files" => {
-                let path = args["path"].as_str().unwrap_or(".");
-                self.list_files(path).await
-            }
-            "bash" => {
-                let cmd = args["command"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing command"))?;
-                self.bash_cancellable(cmd, cancel).await
-            }
-            other => Err(anyhow!("unknown tool: {}", other)),
-        }
-    }
 }
 
 #[cfg(test)]
 impl Sandbox {
-    /// Test helper: a sandbox rooted at `root` with every other setting at
-    /// its default. Never used by the app itself — the real target comes
-    /// from `set_target` (config.json or `--sandbox`), which refuses to
-    /// default to anything implicit.
-    pub fn with_root(root: PathBuf) -> Self {
-        Self::new(SandboxConfig {
-            // Canonicalize so the stored root is the true workspace prefix
-            // (symlinks resolved); fall back to the raw path if that fails.
+    fn with_root(root: PathBuf) -> Self {
+        let mut sandbox = Self::new(SandboxConfig {
             workspace_root: root.canonicalize().unwrap_or(root),
+            permission_mode: PermissionMode::Auto,
             ..SandboxConfig::default()
-        })
+        });
+        // Real commands still have to start the protected wrapper.
+        sandbox.shell = ShellStatus::Available {
+            network_error: None,
+        };
+        sandbox
+    }
+
+    pub async fn execute_tool(&self, call: &ToolCall) -> Result<String> {
+        match self
+            .execute_tool_cancellable(call, None, false, Arc::new(AtomicBool::new(false)))
+            .await?
+        {
+            ToolOutcome::Pending(_) => Err(anyhow!("permission denied: requires user approval")),
+            ToolOutcome::Complete { output, .. } => Ok(output),
+        }
+    }
+
+    async fn bash(&self, command: &str) -> Result<String> {
+        let args = serde_json::json!({"command": command});
+        self.execute_tool(&ToolCall::new("id", "bash", args.to_string()))
+            .await
+    }
+
+    async fn write_file(&self, path: &str, content: &str) -> Result<String> {
+        let args = serde_json::json!({"path": path, "content": content});
+        self.execute_tool(&ToolCall::new("id", "write_file", args.to_string()))
+            .await
+    }
+
+    async fn edit_file(&self, path: &str, old: &str, new: &str) -> Result<String> {
+        let args = serde_json::json!({"path": path, "old_string": old, "new_string": new});
+        self.execute_tool(&ToolCall::new("id", "edit_file", args.to_string()))
+            .await
     }
 }
 
@@ -738,38 +611,43 @@ pub enum Access {
 /// against typo'd destructive commands (see module docs).
 const ADVISORY_BLOCKED: &[&str] = &["rm -rf /", "mkfs", ":(){:|:&};:", "dd if="];
 
-/// Environment variables passed through to shell commands. Everything else
-/// is stripped so credentials (API keys, tokens, cloud credentials) held by
-/// the chatTUI process are not exposed to model-generated commands. This is
-/// hygiene, not isolation: a command can still read files containing
-/// secrets if it can reach them (see module docs).
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "PYTHONUNBUFFERED",
-    "VIRTUAL_ENV",
-    "GOROOT",
-    "GOPATH",
-    "JAVA_HOME",
-    "MAKEFLAGS",
-    "CARGO_TARGET_DIR",
-];
+/// Include the targets of home-directory aliases and a custom Cargo home.
+/// Recompute for each operation so external symlink changes are observed.
+fn private_roots() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(base) = directories::BaseDirs::new() {
+        paths.extend(
+            [
+                ".chatTUI",
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
+            ]
+            .map(|name| canonicalize_deepest(&base.home_dir().join(name))),
+        );
+    }
+    if let Some(cargo) = std::env::var_os("CARGO_HOME").filter(|value| !value.is_empty()) {
+        let cargo = PathBuf::from(cargo);
+        paths.extend(
+            ["credentials", "credentials.toml"].map(|name| canonicalize_deepest(&cargo.join(name))),
+        );
+    }
+    paths
+}
 
-fn env_var_allowed(name: &OsStr) -> bool {
-    let name = name.to_string_lossy();
-    ENV_ALLOWLIST.iter().any(|allowed| *allowed == name) || name.starts_with("LC_")
+fn private_path(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    [".chatTUI", ".ssh", ".aws", ".gnupg"]
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir))
+        || ((name.eq_ignore_ascii_case("credentials")
+            || name.eq_ignore_ascii_case("credentials.toml"))
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|p| p.eq_ignore_ascii_case(".cargo")))
 }
 
 /// Built-in sensitive-file policy. Deliberately small and principled —
@@ -879,116 +757,32 @@ struct ShellOutcome {
     status: std::process::ExitStatus,
 }
 
-/// Spawn `sh -c <cmd>` on the current (unrestricted) worker thread, in its
-/// own process group, with the filtered environment, and collect the
-/// output. Kernel isolation is installed **inside the forked child, just
-/// before execve**, via a `pre_exec` hook — never on this thread — so the
-/// process-spawn machinery runs normally and the shell still never executes
-/// a single instruction unconfined. `require`-mode failures surface as
-/// clean errors here (std plumbs `pre_exec` errors through its spawn-error
-/// channel); auto-mode failures are announced by the child on stderr.
+/// Probes and actual commands use the same bounded supervisor. Launch a
+/// prepared command exactly once. Only its owning worker signals and reaps it.
 #[cfg(unix)]
 fn run_shell_process(
-    cmd: &str,
-    workspace: &Path,
-    isolation: OsIsolation,
-    network_enabled: bool,
-    writable_roots: &[PathBuf],
+    mut builder: std::process::Command,
     cancel: &AtomicBool,
     timeout: Duration,
-) -> Result<ShellOutcome, String> {
+) -> Result<ShellOutcome> {
     use std::sync::mpsc::{self, TryRecvError};
     use std::time::Instant;
     use std::os::unix::process::CommandExt;
 
-    if !network_enabled && isolation == OsIsolation::Off {
-        return Err("shell network is off but OS isolation is disabled; set sandbox.os_isolation to auto or require, or enable /network".into());
-    }
     let started = Instant::now();
-    if cancel.load(Ordering::SeqCst) {
-        return Err("command interrupted before it started".into());
-    }
-    let mut builder = std::process::Command::new("sh");
-    builder
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(workspace)
+    ensure!(
+        !cancel.load(Ordering::SeqCst),
+        "command interrupted before it started"
+    );
+    let mut child = builder
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_clear();
-    for (name, value) in std::env::vars_os() {
-        if env_var_allowed(&name) {
-            builder.env(name, value);
-        }
-    }
-    // Own process group so a timeout can take down the whole tree
-    // (background jobs, grandchildren), not just the `sh` process.
-    //
-    // DECISION FLAG — `kill -9 -1` from a tool command ends the whole
-    // chatTUI session. Chosen approach: seccomp-deny `kill(-1, sig)` inside
-    // the sandboxed child (see `seccomp::build_filter` in os_isolation) —
-    // the one *broad* kill target, everything-at-once — plus this
-    // documented note. Reasoning:
-    // - The alternative wrapper/supervisor-as-group-leader idea does NOT
-    //   actually help: `kill(-1)` on Linux signals every process the sender
-    //   may signal except the sender itself, regardless of process-group
-    //   membership, so a supervisor as pgid leader would still die — and so
-    //   would chatTUI (same uid, same session). Re-shaping the group only
-    //   moves the blast radius.
-    // - Documentation alone was rejected because the footgun stays one
-    //   accidental command away from ending the session; denying `kill(-1)`
-    //   is one small BPF rule, cannot break the timeout kill (that runs
-    //   from the unsandboxed parent via `kill_process_group`), and leaves
-    //   targeted signals (`kill <pid>`, `kill -<pgid>`, `kill %job`) fully
-    //   working for normal build/test flows.
-    // - Residual, documented limits: targeted `kill <pid>`, `pkill` and
-    //   `pidfd_send_signal` can still reach same-uid processes, chatTUI
-    //   included — that is inherent to unprivileged same-uid sandboxing
-    //   (the agent can always read /proc and find the pid) and is called
-    //   out in the module security-model docs.
-    unsafe {
-        builder.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    if isolation != OsIsolation::Off {
-        let roots = writable_roots.to_vec();
-        let strict = isolation == OsIsolation::Require;
-        unsafe {
-            builder.pre_exec(move || {
-                os_isolation::confine_in_child(
-                    &roots, os_isolation::WRITE_ONLY_DEVICES, strict, network_enabled,
-                )
-            });
-        }
-    }
-
-    let mut child = match builder.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            if !network_enabled && matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) {
-                return Err("shell network is off but required isolation is unavailable; refusing to run the command".into());
-            }
-            if isolation == OsIsolation::Require
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
-                )
-            {
-                return Err(
-                    "OS-level isolation is required but unavailable on this system - refusing \
-                     to run the command. Set sandbox.os_isolation = \"auto\" in config.json to \
-                     allow an explicit unrestricted fallback."
-                        .to_string(),
-                );
-            }
-            return Err(format!("spawning sh: {error}"));
-        }
-    };
+        .process_group(0)
+        .spawn()
+        .context("starting shell process")?;
+    // Release the parent's copies of any wrapper-only descriptors.
+    drop(builder);
     // The child remains owned (and unreaped) until the worker knows both its
     // status and the fate of its pipes. Its PID cannot be recycled during a
     // timeout/cancellation signal. Background children that keep a pipe open
@@ -998,14 +792,14 @@ fn run_shell_process(
         Some(pipe) => pipe,
         None => {
             kill_and_reap(&mut child, pid);
-            return Err("stdout unavailable".into());
+            anyhow::bail!("stdout unavailable");
         }
     };
     let stderr_pipe = match child.stderr.take() {
         Some(pipe) => pipe,
         None => {
             kill_and_reap(&mut child, pid);
-            return Err("stderr unavailable".into());
+            anyhow::bail!("stderr unavailable");
         }
     };
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
@@ -1014,13 +808,13 @@ fn run_shell_process(
         .spawn(move || { let _ = stdout_tx.send(read_capped(stdout_pipe)); })
     {
         kill_and_reap(&mut child, pid);
-        return Err(format!("starting stdout reader: {error}"));
+        anyhow::bail!("starting stdout reader: {error}");
     }
     if let Err(error) = std::thread::Builder::new()
         .spawn(move || { let _ = stderr_tx.send(read_capped(stderr_pipe)); })
     {
         kill_and_reap(&mut child, pid);
-        return Err(format!("starting stderr reader: {error}"));
+        anyhow::bail!("starting stderr reader: {error}");
     }
     let mut stdout = None;
     let mut stderr = None;
@@ -1030,16 +824,19 @@ fn run_shell_process(
             // publication or unbounded `sh -c kill ...` helper to race with.
             kill_and_reap(&mut child, pid);
             if cancel.load(Ordering::SeqCst) {
-                return Err("command interrupted; process group was killed".into());
+                anyhow::bail!("command interrupted; process group was killed");
             }
-            return Err(format!("command timed out after {}s; process group was killed", timeout.as_secs()));
+            anyhow::bail!(
+                "command timed out after {}s; process group was killed",
+                timeout.as_secs()
+            );
         }
         if stdout.is_none() {
             match stdout_rx.try_recv() {
                 Ok(data) => stdout = Some(data),
                 Err(TryRecvError::Disconnected) => {
                     kill_and_reap(&mut child, pid);
-                    return Err("stdout reader stopped".into());
+                    anyhow::bail!("stdout reader stopped");
                 },
                 Err(TryRecvError::Empty) => {}
             }
@@ -1049,7 +846,7 @@ fn run_shell_process(
                 Ok(data) => stderr = Some(data),
                 Err(TryRecvError::Disconnected) => {
                     kill_and_reap(&mut child, pid);
-                    return Err("stderr reader stopped".into());
+                    anyhow::bail!("stderr reader stopped");
                 },
                 Err(TryRecvError::Empty) => {}
             }
@@ -1062,7 +859,7 @@ fn run_shell_process(
                 Ok(status) => status,
                 Err(error) => {
                     kill_and_reap(&mut child, pid);
-                    return Err(format!("waiting on sh: {error}"));
+                    anyhow::bail!("waiting on sh: {error}");
                 }
             };
             if let Some(status) = status {
@@ -1187,7 +984,7 @@ async fn read_limited_file(path: &Path, max: usize) -> Result<String> {
     if bytes.len() > max {
         return Err(anyhow!("file exceeds the {max}-byte limit"));
     }
-    Ok(String::from_utf8(bytes).context("file is not UTF-8")?)
+    String::from_utf8(bytes).context("file is not UTF-8")
 }
 
 struct FileTemp(PathBuf);
@@ -1203,7 +1000,12 @@ impl Drop for FileTemp {
 /// swaps remain a TOCTOU risk on platforms without handle-relative openat2;
 /// this is an integrity improvement, not an OS sandbox. Reject hard links
 /// instead of silently changing their semantics with a rename.
-fn atomic_write_file(path: &Path, bytes: &[u8], workspace: &Path) -> Result<()> {
+fn atomic_write_file(
+    path: &Path,
+    bytes: &[u8],
+    workspace: &Path,
+    expected: Option<Option<String>>,
+) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().context("missing parent directory")?;
     if !parent.canonicalize()?.starts_with(workspace) {
@@ -1252,10 +1054,29 @@ fn atomic_write_file(path: &Path, bytes: &[u8], workspace: &Path) -> Result<()> 
     if !parent.canonicalize()?.starts_with(workspace) {
         return Err(anyhow!("parent moved outside workspace before rename"));
     }
-    // Check for a newly swapped symlink. A second change between this check
-    // and rename is still possible without directory-handle syscalls.
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(anyhow!("target became a symlink before rename"));
+    // Recheck the reviewed bytes after the potentially slow write and sync.
+    // Like the path checks above, this is not a cross-process compare-and-swap.
+    let current = std::fs::symlink_metadata(path);
+    ensure!(
+        !current.as_ref().is_ok_and(|meta| !meta.is_file()),
+        "target became a link or non-file"
+    );
+    if let Some(expected) = expected {
+        use std::io::Read;
+        let unchanged = match expected {
+            None => current.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            Some(before) => {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?
+                    .take(before.len() as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                bytes == before.as_bytes()
+            }
+        };
+        ensure!(
+            unchanged,
+            "file changed before applying the edit — fresh review required"
+        );
     }
     std::fs::rename(&temp_path, path).context("renaming replacement file")?;
     guard.0.clear();
@@ -1280,40 +1101,50 @@ fn expand_user_path(raw: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(trimmed))
 }
 
+/// Never delete or reuse a pre-existing directory for an agent test.
+#[cfg(test)]
+pub(crate) fn unique_root(name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("chatTUI_sec_{name}_{}_{stamp}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::time::Instant;
 
-    fn unique_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("chatTUI_sec_{}_{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn sandbox_with_timeout(root: PathBuf, secs: u64) -> Sandbox {
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = root.canonicalize().unwrap_or(root);
-        cfg.shell_timeout = Duration::from_secs(secs);
-        cfg.permission_mode = PermissionMode::FullAuto;
-        Sandbox::new(cfg)
+        let mut sandbox = Sandbox::with_root(root);
+        sandbox.config.shell_timeout = Duration::from_secs(secs);
+        sandbox
     }
 
     #[test]
-    fn default_permissions_restore_full_auto() {
+    fn default_permissions_require_approval() {
         let config = SandboxConfig::default();
-        assert!(config.auto_approve && config.allow_shell);
-        assert_eq!(config.permission_mode, PermissionMode::FullAuto);
+        assert!(config.allow_shell);
+        assert_eq!(config.permission_mode, PermissionMode::Ask);
     }
 
     #[test]
     fn sandbox_resolves_inside_root() {
         let dir = unique_root("resolve");
         let sandbox = Sandbox::with_root(dir.clone());
-        let p = sandbox.resolve_path("src/main.rs").unwrap();
+        let p = sandbox.resolve_path("src/main.rs", Access::Read).unwrap();
         assert!(p.starts_with(&dir));
     }
 
@@ -1321,18 +1152,22 @@ mod tests {
     fn sandbox_blocks_traversal() {
         let dir = unique_root("traversal");
         let sandbox = Sandbox::with_root(dir);
-        assert!(sandbox.resolve_path("../../etc/passwd").is_err());
-        assert!(sandbox.resolve_path("..").is_err());
-        assert!(sandbox.resolve_path("a/../../..").is_err());
-        assert!(sandbox.resolve_path("./sub/../../../x").is_err());
+        assert!(sandbox
+            .resolve_path("../../etc/passwd", Access::Read)
+            .is_err());
+        assert!(sandbox.resolve_path("..", Access::Read).is_err());
+        assert!(sandbox.resolve_path("a/../../..", Access::Read).is_err());
+        assert!(sandbox
+            .resolve_path("./sub/../../../x", Access::Read)
+            .is_err());
     }
 
     #[test]
     fn absolute_paths_outside_workspace_are_denied() {
         let dir = unique_root("abs-deny");
         let sandbox = Sandbox::with_root(dir);
-        assert!(sandbox.resolve_path("/etc/passwd").is_err());
-        assert!(sandbox.resolve_path("/usr/bin/env").is_err());
+        assert!(sandbox.resolve_path("/etc/passwd", Access::Read).is_err());
+        assert!(sandbox.resolve_path("/usr/bin/env", Access::Read).is_err());
     }
 
     #[test]
@@ -1345,7 +1180,9 @@ mod tests {
         let outside = dir.join("missing-dir").join("..").join("..").join("etc");
         let escape = outside.join("passwd");
         assert!(escape.is_absolute());
-        assert!(sandbox.resolve_path(&escape.to_string_lossy()).is_err());
+        assert!(sandbox
+            .resolve_path(&escape.to_string_lossy(), Access::Read)
+            .is_err());
     }
 
     #[test]
@@ -1354,7 +1191,9 @@ mod tests {
         let sandbox = Sandbox::with_root(dir.clone());
         let root = dir.canonicalize().unwrap();
         let target = root.join("sub").join("new-file.txt");
-        let resolved = sandbox.resolve_path(&target.to_string_lossy()).unwrap();
+        let resolved = sandbox
+            .resolve_path(&target.to_string_lossy(), Access::Read)
+            .unwrap();
         assert!(resolved.starts_with(&root));
         assert_eq!(resolved, target);
     }
@@ -1365,7 +1204,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let sandbox = Sandbox::with_root(dir.clone());
         let root = dir.canonicalize().unwrap();
-        let resolved = sandbox.resolve_path("sub/../keep.txt").unwrap();
+        let resolved = sandbox
+            .resolve_path("sub/../keep.txt", Access::Read)
+            .unwrap();
         assert_eq!(resolved, root.join("keep.txt"));
     }
 
@@ -1373,9 +1214,9 @@ mod tests {
     fn nul_bytes_and_empty_paths_are_rejected() {
         let dir = unique_root("nul");
         let sandbox = Sandbox::with_root(dir);
-        assert!(sandbox.resolve_path("").is_err());
-        assert!(sandbox.resolve_path("   ").is_err());
-        assert!(sandbox.resolve_path("a\0b").is_err());
+        assert!(sandbox.resolve_path("", Access::Read).is_err());
+        assert!(sandbox.resolve_path("   ", Access::Read).is_err());
+        assert!(sandbox.resolve_path("a\0b", Access::Read).is_err());
     }
 
     #[cfg(unix)]
@@ -1472,10 +1313,8 @@ mod tests {
         std::fs::write(dir.join("secrets.json"), "{}").unwrap();
         std::fs::write(dir.join("service.token"), "t").unwrap();
         std::fs::write(dir.join("anything-else.txt"), "ok").unwrap();
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.extra_sensitive_names = vec!["secrets.json".into(), ".token".into()];
-        let sandbox = Sandbox::new(cfg);
+        let mut sandbox = Sandbox::with_root(dir);
+        sandbox.config.extra_sensitive_names = vec!["secrets.json".into(), ".token".into()];
         assert!(sandbox
             .read_file("secrets.json", 1, DEFAULT_READ_LIMIT)
             .await
@@ -1515,7 +1354,7 @@ mod tests {
     fn default_sandbox_has_no_implicit_cwd_target() {
         let sandbox = Sandbox::new(SandboxConfig::default());
         assert!(!sandbox.has_target());
-        assert!(sandbox.resolve_path("src/main.rs").is_err());
+        assert!(sandbox.resolve_path("src/main.rs", Access::Read).is_err());
         // No target also means no shell, regardless of mode.
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(rt.block_on(sandbox.bash("echo hi")).is_err());
@@ -1541,11 +1380,17 @@ mod tests {
         assert!(formatted.contains("truncated"));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn nonzero_shell_exit_is_an_error_even_with_output() {
-        let sandbox = Sandbox::with_root(unique_root("nonzero-shell"));
-        let err = sandbox.bash("echo broken >&2; exit 7").await.unwrap_err();
+        let root = unique_root("nonzero-shell");
+        let sandbox = Sandbox::with_root(root.clone());
+        let err = sandbox
+            .bash("echo x >> ran; echo 'bwrap: broken' >&2; exit 7")
+            .await
+            .unwrap_err();
+        assert!(!err.is::<os_isolation::SetupError>());
+        assert_eq!(std::fs::read(root.join("ran")).unwrap(), b"x\n");
         assert!(err.to_string().contains("exit status: 7"));
         assert!(err.to_string().contains("broken"));
     }
@@ -1583,7 +1428,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn bash_completes_within_timeout() {
         let dir = unique_root("bash-ok");
@@ -1594,8 +1439,10 @@ mod tests {
 
     #[test]
     fn shell_timeout_is_clamped_away_from_zero() {
-        let mut cfg = SandboxConfig::default();
-        cfg.shell_timeout = Duration::ZERO;
+        let mut cfg = SandboxConfig {
+            shell_timeout: Duration::ZERO,
+            ..SandboxConfig::default()
+        };
         assert_eq!(
             cfg.effective_shell_timeout(),
             Duration::from_secs(MIN_SHELL_TIMEOUT_SECS)
@@ -1604,7 +1451,7 @@ mod tests {
         assert_eq!(cfg.effective_shell_timeout(), Duration::from_secs(45));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn bash_timeout_is_enforced() {
         let dir = unique_root("timeout");
@@ -1619,65 +1466,80 @@ mod tests {
         assert!(elapsed.as_secs() < 4, "timeout took too long: {elapsed:?}");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn bash_timeout_kills_background_processes() {
-        // `sh` exits only after `wait`; the backgrounded sleep keeps the
-        // output pipes open, so a naive implementation would hang forever
-        // here. The timeout must fire AND the process group must die.
-        let dir = unique_root("timeout-group");
-        let sandbox = sandbox_with_timeout(dir, 1);
-        let result = sandbox.bash("sleep 37 & wait").await;
-        assert!(result.is_err());
-        let mut gone = false;
-        for _ in 0..40 {
-            if !process_running("sleep 37") {
-                gone = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(gone, "backgrounded `sleep 37` survived the timeout kill");
-    }
-
-    #[cfg(unix)]
-    fn process_running(needle: &str) -> bool {
-        let entries = match std::fs::read_dir("/proc") {
-            Ok(entries) => entries,
-            Err(_) => return false,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
-                let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-                if text.contains(needle) {
-                    return true;
+    async fn timeout_and_interrupt_stop_started_descendants() {
+        // The child signals readiness by opening a pipe to the test. EOF
+        // proves the writer actually exited, even if the shell was reaped.
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        for interrupt in [false, true] {
+            let dir = unique_root(if interrupt {
+                "interrupt-group"
+            } else {
+                "timeout-group"
+            });
+            let sandbox = sandbox_with_timeout(dir.clone(), if interrupt { 10 } else { 1 });
+            let pipe = dir.join("child");
+            let path = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: path points to a valid, NUL-terminated pathname.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut reader = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pipe)
+                .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let task = tokio::spawn(async move {
+                let call = ToolCall::new(
+                    "kill",
+                    "bash",
+                    r#"{"command":"(printf x; exec sleep 30) > child & wait"}"#,
+                );
+                sandbox
+                    .execute_tool_cancellable(&call, None, false, flag)
+                    .await
+            });
+            let mut buf = [0];
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !matches!(reader.read(&mut buf), Ok(1)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }
+            })
+            .await
+            .expect("descendant did not start");
+            assert_eq!(buf, [b'x']);
+            assert_eq!(
+                reader.read(&mut buf).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            cancel.store(interrupt, Ordering::SeqCst);
+            let error = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(if interrupt {
+                    "interrupted"
+                } else {
+                    "timed out"
+                }),
+                "{error}"
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !matches!(reader.read(&mut buf), Ok(0)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a descendant kept the pipe open");
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        false
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_does_not_inherit_sensitive_environment() {
-        let dir = unique_root("env");
-        let sandbox = Sandbox::with_root(dir);
-        std::env::set_var("CHATTUI_SECRET_TEST", "top-secret-value");
-        let secret = sandbox.bash(r#"printf '%s' "$CHATTUI_SECRET_TEST""#).await.unwrap();
-        assert!(
-            !secret.contains("top-secret-value"),
-            "credentials leaked into the shell environment"
-        );
-        // The allowlist keeps the shell usable for builds.
-        let path = sandbox.bash("printenv PATH").await.unwrap();
-        assert!(!path.trim().is_empty(), "allowlisted PATH must survive");
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn bash_denies_commands_naming_sensitive_files() {
         let dir = unique_root("shell-sensitive");
@@ -1692,189 +1554,408 @@ mod tests {
         assert!(sandbox.bash("echo hello world").await.is_ok());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn shell_reads_outside_the_workspace_are_allowed_by_design() {
-        // Pins the honest behavior in BOTH modes: even with kernel isolation
-        // active, reads outside the workspace stay allowed (toolchains must
-        // read system files; secret-read protection is application policy).
-        // Writes outside are covered by the isolation-specific tests below.
-        let dir = unique_root("no-sandbox");
-        let sandbox = Sandbox::with_root(dir);
-        let out = sandbox.bash("cat /etc/hosts").await.unwrap();
-        assert!(!out.trim().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_kernel_isolation_denies_outside_writes_when_supported() {
-        if !os_isolation::os_isolation_supported() {
-            eprintln!("skipping: kernel lacks Landlock/seccomp support");
-            return;
+    async fn project_only_hardlinks_work_but_links_to_git_or_private_data_are_masked() {
+        let root = unique_root("links");
+        std::fs::write(root.join("project"), "project").unwrap();
+        std::fs::hard_link(root.join("project"), root.join("build-artifact")).unwrap();
+        for name in [".git", ".ssh"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            let source = root.join(name).join("secret");
+            std::fs::write(&source, "synthetic").unwrap();
+            std::fs::hard_link(source, root.join(format!("alias{name}"))).unwrap();
         }
-        let Some(home) = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-        else {
-            eprintln!("skipping: HOME is not set");
-            return;
-        };
-        let dir = unique_root("iso-write");
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.os_isolation = OsIsolation::Require;
-        cfg.permission_mode = PermissionMode::FullAuto;
-        let sandbox = Sandbox::new(cfg);
-
-        let escape = home.join("chattui_iso_escape_probe");
-        let _ = std::fs::remove_file(&escape);
-
-        // Write outside the workspace: the kernel must refuse it, and
-        // nonzero shell status must propagate instead of faking success.
-        let err = sandbox
-            .bash(&format!("touch '{}'", escape.display()))
-            .await
-            .unwrap_err();
-        let lower = err.to_string().to_ascii_lowercase();
-        assert!(
-            lower.contains("permission denied") || lower.contains("operation not permitted"),
-            "expected a filesystem denial, got: {err}"
-        );
-        assert!(
-            !escape.exists(),
-            "the sandboxed shell must not be able to write outside the workspace"
-        );
-
-        // The workspace itself stays writable, and normal output flows.
+        let sandbox = Sandbox::with_root(root.clone());
         let out = sandbox
-            .bash("echo ok > inside.txt && cat inside.txt")
+            .bash(
+                r#"set -e
+            test "$(cat build-artifact)" = project
+            echo changed > build-artifact
+            test "$(cat project)" = changed
+            for path in alias.git alias.ssh; do
+                test -z "$(cat "$path" 2>/dev/null || true)"
+                if (echo x > "$path") 2>/dev/null; then exit 1; fi
+            done
+            printf safe
+        "#,
+            )
             .await
             .unwrap();
-        assert!(out.contains("ok"), "unexpected output: {out}");
-        assert!(dir.join("inside.txt").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out, "safe");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_network_access_is_denied_when_isolation_is_supported() {
-        if !os_isolation::os_isolation_supported() {
-            eprintln!("skipping: kernel lacks Landlock/seccomp support");
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_shell_hides_synthetic_credentials_and_shared_inodes() {
+        use std::os::unix::fs::symlink;
+        // Run the fixture in a separate process so HOME/CARGO_HOME and the
+        // synthetic secret cannot change the environment of parallel tests.
+        let root = if std::env::var_os("CHATTUI_FIXTURE_ROOT").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            // Only the fixture process may write here. Never use an inherited
+            // marker as permission to write in the caller's working directory.
+            let home = std::env::current_dir().unwrap();
+            assert_eq!(std::env::var_os("HOME").unwrap(), home);
+            assert!(home
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"chatTUI_sec_credentials_"));
+            let project = home.join("project");
+            std::fs::create_dir(&project).unwrap();
+            project
+        } else {
+            let base = unique_root("credentials");
+            let project = base.join("project");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::protected_shell_hides_synthetic_credentials_and_shared_inodes",
+                    "--nocapture",
+                ])
+                .current_dir(&base)
+                .env_clear()
+                .env("HOME", &base)
+                .env("CHATTUI_FIXTURE_ROOT", "1")
+                .env("CARGO_HOME", project.join(".git/custom-cargo"))
+                .env("FAKE_API_KEY", "synthetic")
+                .env("CARGO_TARGET_DIR", &base)
+                .env("TMPDIR", base.join("host-tmp"))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&base).unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
             return;
+        };
+        let sandbox = Sandbox::with_root(root.clone());
+        let paths = [
+            ".chatTUI/config.json",
+            ".ssh/token",
+            ".aws/config",
+            ".gnupg/secret",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".git/custom-cargo/credentials",
+            ".git/custom-cargo/credentials.toml",
+            "home-alias/config",
+        ];
+        for name in paths {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "synthetic").unwrap();
         }
-        let dir = unique_root("iso-net");
-        let mut sandbox = Sandbox::with_root(dir);
-        sandbox.network_enabled = false;
-        // `ping` needs a socket; under isolation the kernel refuses it.
-        let err = sandbox.bash("ping -c1 -W1 127.0.0.1").await.unwrap_err();
-        let lower = err.to_string().to_ascii_lowercase();
-        if lower.contains("not found") {
-            eprintln!("skipping: ping is not installed");
-            return;
+        symlink(".ssh", root.join("alias")).unwrap();
+        let home = root.parent().unwrap();
+        symlink(root.join("home-alias"), home.join(".aws")).unwrap();
+        std::fs::create_dir(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/token"), "synthetic").unwrap();
+        let outside = home.join("outside");
+        std::fs::write(&outside, "outside").unwrap();
+        std::fs::hard_link(&outside, root.join("linked")).unwrap();
+        std::fs::write(
+            root.join("check.sh"),
+            format!(
+                r#"set -e
+            test -z "$FAKE_API_KEY$CARGO_HOME$CARGO_TARGET_DIR$CHATTUI_FIXTURE_ROOT"
+            test ! -e ../.ssh/token
+            test "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin
+            test "$HOME" = /run/chattui
+            test "$TMPDIR" = /tmp
+            for path in {} alias/token linked; do
+                test "$(cat "$path" 2>/dev/null || true)" = ""
+                if (echo modified > "$path") 2>/dev/null; then exit 1; fi
+            done
+            printf ok
+        "#,
+                paths.join(" ")
+            ),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(sandbox.bash("sh check.sh").await.unwrap(), "ok");
+            for name in paths.into_iter().chain(["alias/token", "linked"]) {
+                assert!(sandbox.read_file(name, 1, 1).await.is_err(), "read {name}");
+                assert!(
+                    sandbox.write_file(name, "bad").await.is_err(),
+                    "write {name}"
+                );
+            }
+            let inside = Sandbox::with_root(root.join(".ssh"));
+            assert!(inside.read_file("token", 1, 1).await.is_err());
+            assert!(inside.bash("echo bad > token").await.is_err());
+            let home = Sandbox::with_root(root.parent().unwrap().to_owned());
+            assert!(home.bash("echo bad > outside").await.is_err());
+        });
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+        for name in paths {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), b"synthetic");
         }
-        assert!(
-            lower.contains("permitted") || lower.contains("denied"),
-            "expected a socket permission failure, got: {err}"
-        );
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn shell_network_toggle_controls_real_connections() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::time::{Duration, Instant};
+    async fn ordinary_and_linked_git_metadata_are_read_only_but_inspectable() {
+        let base = unique_root("git-metadata");
+        let main = base.join("main project");
+        let linked = base.join("linked project");
+        let git = main.join(".git");
+        let worktree = git.join("worktrees/linked");
+        for dir in [
+            &linked,
+            &worktree,
+            &git.join("objects"),
+            &git.join("refs/heads"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Ordinary and linked empty repositories with a shared metadata tree.
+        for dir in [&git, &worktree] {
+            std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", worktree.display()),
+        )
+        .unwrap();
+        std::fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join("gitdir"),
+            format!("{}/.git\n", linked.display()),
+        )
+        .unwrap();
+        std::fs::create_dir(git.join(".ssh")).unwrap();
+        std::fs::write(git.join(".ssh/token"), "synthetic").unwrap();
+        std::fs::hard_link(git.join(".ssh/token"), git.join("linked-token")).unwrap();
+        for root in [main, linked.clone()] {
+            let sandbox = Sandbox::with_root(root.clone());
+            std::fs::write(root.join("a"), "untracked").unwrap();
+            let out = sandbox
+                .bash(
+                    r#"set -e
+                git status --porcelain
+                git rev-parse --is-inside-work-tree
+                for file in .ssh/token linked-token; do
+                    test -z "$(cat "$(git rev-parse --git-common-dir)/$file" 2>/dev/null || true)"
+                done
+                if (echo bad > "$(git rev-parse --git-dir)/HEAD"); then exit 1; fi
+                if (echo bad > "$(git rev-parse --git-common-dir)/HEAD"); then exit 1; fi
+                if rm -f .git; then exit 1; fi
+                echo ok > a
+            "#,
+                )
+                .await
+                .unwrap();
+            assert!(out.contains("?? a") && out.contains("true"), "{out}");
+            assert_eq!(std::fs::read(root.join("a")).unwrap(), b"ok\n");
+        }
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", base.display())).unwrap();
+        let sandbox = Sandbox::with_root(linked);
+        assert!(sandbox.bash("echo bad > a").await.is_err());
+        assert_eq!(
+            std::fs::read(sandbox.config.workspace_root.join("a")).unwrap(),
+            b"ok\n"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
-        if !os_isolation::os_isolation_supported() {
-            eprintln!("skipping: kernel lacks Landlock/seccomp support");
-            return;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_approved_call_and_its_children_reach_local_sockets() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let root = unique_root("one-network-call");
+        let sandbox = Sandbox::with_root(root.clone());
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = tcp.local_addr().unwrap();
+        let socket = root.join("test.sock");
+        let unix = UnixListener::bind(&socket).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        unix.set_nonblocking(true).unwrap();
+        // Positive controls for both listeners before testing the offline tool.
+        drop(TcpStream::connect(address).unwrap());
+        drop(UnixStream::connect(socket).unwrap());
+        tcp.accept().unwrap();
+        unix.accept().unwrap();
+        let program = format!(
+            r#"import socket
+for family, dest in [(socket.AF_INET, ('127.0.0.1', {})), (socket.AF_UNIX, 'test.sock')]:
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1)
+            sock.connect(dest)
+        print('connected')
+    except PermissionError:
+        print('blocked')
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0) if family == socket.AF_INET else 'server.sock')
+            sock.listen()
+        print('listening')
+    except PermissionError:
+        print('listener blocked')
+"#,
+            address.port()
+        );
+        std::fs::write(root.join("local.py"), program).unwrap();
+        let command = "python3 local.py && echo done";
+        let args =
+            serde_json::json!({"command":command,"network":true,"reason":"Check local listeners"});
+        let call = ToolCall::new("net", "bash", args.to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        for network in [false, true, false] {
+            let out = if network {
+                let ToolOutcome::Pending(approval) = sandbox
+                    .execute_tool_cancellable(&call, None, false, cancel.clone())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("network requires approval")
+                };
+                assert!(
+                    matches!(&approval.review, Review::Shell { reason: Some(reason), full_access: false, .. } if reason == "Check local listeners")
+                );
+                assert!(tcp.accept().is_err() && unix.accept().is_err());
+                let result = sandbox
+                    .execute_tool_cancellable(&call, Some(approval), false, cancel.clone())
+                    .await
+                    .unwrap();
+                let ToolOutcome::Complete { output, .. } = result else {
+                    panic!("approval did not run")
+                };
+                output
+            } else {
+                sandbox.bash(command).await.unwrap()
+            };
+            let expected = if network { "connected" } else { "blocked" };
+            assert_eq!(
+                out,
+                format!("{expected}\nlistener blocked\n{expected}\nlistener blocked\ndone\n")
+            );
+            assert_eq!(tcp.accept().is_ok(), network);
+            assert_eq!(unix.accept().is_ok(), network);
         }
-        if std::process::Command::new("curl").arg("--version").output().is_err() {
-            eprintln!("skipping: curl is not installed");
-            return;
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                        let mut request = [0; 1024];
-                        let _ = stream.read(&mut request);
-                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
-                        return;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("test server: {error}"),
-                }
-            }
+        assert!(matches!(
+            sandbox
+                .execute_tool_cancellable(&call, None, false, cancel)
+                .await
+                .unwrap(),
+            ToolOutcome::Pending(_)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn full_access_is_explicit_and_never_inherited_or_replayed() {
+        let root = unique_root("full-access");
+        let mut sandbox = Sandbox::new(SandboxConfig {
+            workspace_root: root.canonicalize().unwrap(),
+            permission_mode: PermissionMode::Auto,
+            os_isolation: OsIsolation::Off,
+            ..SandboxConfig::default()
         });
-        let dir = unique_root("network-toggle");
-        let mut sandbox = Sandbox::with_root(dir);
-        sandbox.config.os_isolation = OsIsolation::Require;
-        let command = format!("curl -fsS --max-time 3 http://127.0.0.1:{port}/");
-        sandbox.network_enabled = false;
-        assert!(sandbox.bash(&command).await.is_err());
-        sandbox.network_enabled = true;
-        let result = sandbox.bash(&command).await;
-        server.join().unwrap();
-        assert!(result.unwrap().contains("ok"));
+        let marker = root.join("ran");
+        let command = "echo ran >> ran; exit 7";
+        let args =
+            serde_json::json!({"command":command,"network":true,"reason":"Test the exit status"});
+        let call = ToolCall::new("full", "bash", args.to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(sandbox.bash(command).await.is_err());
+        let ToolOutcome::Pending(approval) = sandbox
+            .execute_tool_cancellable(&call, None, false, cancel.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("Auto may not grant Full Access")
+        };
+        assert!(matches!(
+            &approval.review,
+            Review::Shell {
+                full_access: true,
+                reason: Some(_),
+                ..
+            }
+        ));
+        assert!(!marker.exists());
+        let error = sandbox
+            .execute_tool_cancellable(&call, Some(approval), false, cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exit status: 7"));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran\n");
+        let ToolOutcome::Pending(approval) = sandbox
+            .execute_tool_cancellable(&call, None, false, cancel.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("approval carried forward")
+        };
+        sandbox.network_requests = false;
+        assert!(sandbox
+            .execute_tool_cancellable(&call, Some(approval), false, cancel.clone())
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
+        assert!(sandbox.write_file(".env", "x").await.is_err());
+        assert!(!sandbox.offers(permissions::ToolKind::Shell));
+        sandbox.network_requests = true;
+        sandbox.config.allow_shell = false;
+        assert!(sandbox
+            .execute_tool_cancellable(&call, None, false, cancel.clone())
+            .await
+            .is_err());
+        sandbox.config.allow_shell = true;
+        sandbox.set_mode(PermissionMode::ReadOnly);
+        assert!(sandbox
+            .execute_tool_cancellable(&call, None, false, cancel)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn network_off_refuses_shell_when_os_isolation_is_disabled() {
-        let mut sandbox = Sandbox::with_root(unique_root("network-off-isolation-off"));
-        sandbox.network_enabled = false;
-        sandbox.config.os_isolation = OsIsolation::Off;
-        assert!(sandbox.bash("echo hello").await.unwrap_err().to_string().contains("network is off"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_auto_mode_fallback_is_explicit_not_silent() {
-        let dir = unique_root("iso-auto");
-        let sandbox = Sandbox::with_root(dir);
-        let out = sandbox.bash("echo hi").await.unwrap();
-        let supported = os_isolation::os_isolation_supported();
-        if supported {
-            assert!(
-                !out.contains("os-level isolation unavailable"),
-                "no warning may appear when isolation applied: {out}"
-            );
-        } else {
-            assert!(
-                out.contains("os-level isolation unavailable"),
-                "the unrestricted fallback must say so explicitly: {out}"
-            );
-        }
-        assert!(out.contains("hi"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bash_require_mode_fails_closed_when_isolation_unsupported() {
-        // Only meaningful on machines without kernel support; elsewhere the
-        // command simply runs (confined), so the test asserts the invariant
-        // that holds in both worlds.
-        let dir = unique_root("iso-require");
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.os_isolation = OsIsolation::Require;
-        cfg.permission_mode = PermissionMode::FullAuto;
-        let sandbox = Sandbox::new(cfg);
-        let result = sandbox.bash("echo hi").await;
-        if os_isolation::os_isolation_supported() {
-            assert!(result.unwrap().contains("hi"));
-        } else {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("required but unavailable"), "{error}");
-        }
+    async fn bash_separates_host_processes_and_persistent_storage() {
+        let base = unique_root("host");
+        let dir = base.join("workspace");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(base.join("host"), "original").unwrap();
+        let sandbox = Sandbox::with_root(dir.clone());
+        let pid = std::process::id();
+        let result = sandbox
+            .bash(&format!(
+                r#"set -e
+            test ! -e /proc/{pid}
+            if kill -0 {pid}; then exit 1; fi
+            grep -E '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+            grep -E '^CapEff:[[:space:]]+0+$' /proc/self/status
+            test -c /dev/null && test ! -e /dev/tty0 && test ! -t 0
+            if read line; then exit 1; fi
+            test -r /etc/hosts
+            test ! -e ../host
+            echo scratch > ../host
+            if (echo bad > /outside); then exit 1; fi
+            echo hello > a; mv a b; echo ok > b; cat b; rm b
+        "#
+            ))
+            .await
+            .unwrap();
+        assert!(result.contains("ok"));
+        assert_eq!(std::fs::read(base.join("host")).unwrap(), b"original");
+        assert!(!dir.join("b").exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -1888,60 +1969,76 @@ mod tests {
 
     #[tokio::test]
     async fn permission_modes_gate_tools() {
-        let dir = unique_root("perm");
-
-        // read-only: reads pass the policy (file-not-found, not permission),
-        // writes/edits/shell are refused.
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.permission_mode = PermissionMode::ReadOnly;
-        let sandbox = Sandbox::new(cfg);
+        let mut sandbox = Sandbox::with_root(unique_root("perm"));
+        sandbox.set_mode(PermissionMode::ReadOnly);
         let err = sandbox.read_file("missing.txt", 1, DEFAULT_READ_LIMIT).await.unwrap_err();
         assert!(err.to_string().contains("file not found"));
-        let err = sandbox.write_file("x.txt", "y").await.unwrap_err();
-        assert!(err.to_string().contains("permission denied"), "{err}");
-        let err = sandbox.edit_file("x.txt", "a", "b").await.unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
-        let err = sandbox.bash("echo hi").await.unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
-
-        // workspace-write: files yes, shell no.
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.permission_mode = PermissionMode::WorkspaceWrite;
-        let sandbox = Sandbox::new(cfg);
+        assert!(sandbox.write_file("x.txt", "y").await.is_err());
+        assert!(sandbox.edit_file("x.txt", "a", "b").await.is_err());
+        assert!(sandbox.bash("echo hi").await.is_err());
+        sandbox.set_mode(PermissionMode::Ask);
+        assert!(sandbox
+            .write_file("x.txt", "y")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("approval"));
+        sandbox.config.allow_shell = false;
+        sandbox.set_mode(PermissionMode::Auto);
         sandbox.write_file("x.txt", "y").await.unwrap();
-        assert!(sandbox.read_file("x.txt", 1, DEFAULT_READ_LIMIT).await.unwrap().contains("y"));
-        let err = sandbox.bash("echo hi").await.unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
+        assert!(sandbox
+            .bash("echo hi")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("allow_shell"));
+    }
 
-        // ask-before-write denies a write that was not approved (the app asks
-        // first and runs approved calls via `execute_tool_cancellable`).
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.permission_mode = PermissionMode::AskBeforeWrite;
-        let sandbox = Sandbox::new(cfg);
-        let err = sandbox.write_file("y.txt", "y").await.unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
-        assert!(err.to_string().contains("ask-before-write"));
+    #[tokio::test]
+    async fn redesign_executor_rejects_bad_arguments_before_side_effects() {
+        let sandbox = Sandbox::with_root(unique_root("bad-args"));
+        for (name, args) in [
+            ("list_files", "[]"),
+            ("list_files", r#"{"path":0}"#),
+            (
+                "write_file",
+                r#"{"path":"made","content":"x","extra":true}"#,
+            ),
+            ("write_file", r#"{"path":"a","path":"made","content":"x"}"#),
+            ("bash", r#"{"command":"true","network":"yes"}"#),
+            ("bash", r#"{"command":"true","network":true}"#),
+            ("bash", r#"{"command":"true","network":true,"reason":"  "}"#),
+        ] {
+            let call = ToolCall::new("1", name, args);
+            assert!(sandbox.execute_tool(&call).await.is_err(), "{args}");
+        }
+        assert!(!sandbox.config.workspace_root.join("made").exists());
+    }
 
-        // The legacy master switch still wins over full-auto for shell.
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.permission_mode = PermissionMode::FullAuto;
-        cfg.allow_shell = false;
-        let sandbox = Sandbox::new(cfg);
-        let err = sandbox.bash("echo hi").await.unwrap_err();
-        assert!(err.to_string().contains("allow_shell"));
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn redesign_shell_protects_git_and_uses_private_tmp() {
+        let root = unique_root("private-tmp");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let sandbox = Sandbox::with_root(root.clone());
+        sandbox.bash("printf ok > inside").await.unwrap();
+        assert_eq!(std::fs::read(root.join("inside")).unwrap(), b"ok");
+        assert!(sandbox.bash("printf bad > .git/HEAD").await.is_err());
+        let scratch = format!("/tmp/chat-tui-scratch-{}", std::process::id());
+        sandbox
+            .bash(&format!("printf temp > {scratch}"))
+            .await
+            .unwrap();
+        assert!(!Path::new(&scratch).exists());
+        sandbox.bash(&format!("test ! -e {scratch}")).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
     async fn execute_tool_refuses_unknown_tools_and_denied_kinds() {
         let dir = unique_root("dispatch");
-        let mut cfg = SandboxConfig::default();
-        cfg.workspace_root = dir.canonicalize().unwrap();
-        cfg.permission_mode = PermissionMode::ReadOnly;
-        let sandbox = Sandbox::new(cfg);
+        let mut sandbox = Sandbox::with_root(dir);
+        sandbox.set_mode(PermissionMode::ReadOnly);
 
         let unknown = ToolCall::new("1", "rm_file", "{}");
         let err = sandbox.execute_tool(&unknown).await.unwrap_err();

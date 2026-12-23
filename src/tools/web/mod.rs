@@ -77,6 +77,13 @@ impl WebRequest {
         }
     }
 
+    pub fn recipient(&self) -> &str {
+        match &self.0 {
+            Action::Fetch(url) => url.host_str().expect("public URL has a DNS host"),
+            Action::Search(_) => "www.bing.com",
+        }
+    }
+
     pub fn argument(&self) -> &str {
         match &self.0 {
             Action::Fetch(url) => url.as_str(),

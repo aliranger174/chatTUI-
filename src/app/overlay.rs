@@ -4,6 +4,7 @@
 
 use crate::api::types::ReasoningEffort;
 use crate::app::{App, Cell, ClipboardPending};
+use crate::sandbox::permissions::PermissionMode;
 use std::time::{Duration, Instant};
 
 /// Full-screen popups rendered on top of the interface.
@@ -15,6 +16,7 @@ pub enum Overlay {
     Models { selected: usize },
     Providers { selected: usize },
     Effort { selected: usize },
+    Permissions { selected: usize },
 }
 
 impl App {
@@ -49,6 +51,33 @@ impl App {
         if effort != self.config.reasoning_effort {
             self.config.reasoning_effort = effort;
             self.push_notice(format!("reasoning effort set to {}", effort.as_str()));
+        }
+        self.overlay = None;
+    }
+
+    pub(super) fn open_permissions(&mut self) {
+        let selected = PermissionMode::ALL
+            .iter()
+            .position(|&mode| mode == self.sandbox.config.permission_mode)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Permissions { selected });
+    }
+
+    pub fn move_permission_selection(&mut self, delta: i32) {
+        if let Some(Overlay::Permissions { selected }) = &mut self.overlay {
+            let len = PermissionMode::ALL.len() as i32;
+            *selected = (*selected as i32 + delta).rem_euclid(len) as usize;
+        }
+    }
+
+    pub fn apply_selected_permission(&mut self) {
+        let Some(Overlay::Permissions { selected }) = self.overlay else {
+            return;
+        };
+        if let Some(&mode) = PermissionMode::ALL.get(selected) {
+            if mode != self.sandbox.config.permission_mode {
+                self.set_permission_mode(mode);
+            }
         }
         self.overlay = None;
     }
@@ -115,6 +144,7 @@ impl App {
                 return;
             }
             let saved = self.sessions.select(selected);
+            self.sandbox.reset_chat();
             self.rebuild_cells();
             self.report_save(saved);
             self.scroll_from_bottom = 0;
@@ -146,6 +176,7 @@ impl App {
             *selected = (*selected).min(len - 1);
         }
         if was_current {
+            self.sandbox.reset_chat();
             self.rebuild_cells();
             self.scroll_from_bottom = 0;
         }

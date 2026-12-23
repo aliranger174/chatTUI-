@@ -1,296 +1,247 @@
-//! Minimal permission layer for agent tool execution.
-//!
-//! This is an *application-level policy*, not an OS security boundary: it
-//! decides which classes of tools may run at all. The `Ask*` modes mark the
-//! requests that need the user's approval first: the app asks (the same
-//! prompt `/approve` uses) and runs the call only on a yes — see
-//! [`PermissionMode::approved`].
+//! The same capability decision gates advertisement, review and execution.
 
-use anyhow::Result;
+use super::{
+    os_isolation::{OsIsolation, ShellStatus},
+    Sandbox,
+};
 
-/// The class of capability a tool needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
-    /// `read_file`, `list_files`.
     Read,
-    /// `write_file`.
     Write,
-    /// `edit_file`.
     Edit,
-    /// `bash`.
     Shell,
-    /// An outbound HTTPS request in the app, never shell networking.
     Web,
 }
 
 impl ToolKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ToolKind::Read => "read",
-            ToolKind::Write => "write",
-            ToolKind::Edit => "edit",
-            ToolKind::Shell => "shell",
-            ToolKind::Web => "web",
-        }
-    }
-
-    /// Map a tool name from [`crate::tools`] to its capability class.
-    /// Unknown tools return `None` (and are refused by the executor).
-    pub fn from_tool_name(name: &str) -> Option<ToolKind> {
+    pub fn from_tool_name(name: &str) -> Option<Self> {
         match name {
-            "read_file" | "list_files" => Some(ToolKind::Read),
-            "write_file" => Some(ToolKind::Write),
-            "edit_file" => Some(ToolKind::Edit),
-            "bash" => Some(ToolKind::Shell),
-            "web_search" | "fetch_url" => Some(ToolKind::Web),
+            "read_file" | "list_files" => Some(Self::Read),
+            "write_file" => Some(Self::Write),
+            "edit_file" => Some(Self::Edit),
+            "bash" => Some(Self::Shell),
+            "web_search" | "fetch_url" => Some(Self::Web),
             _ => None,
         }
     }
 }
 
-/// Application-level permission mode.
-///
-/// Enabling agent mode never widens permissions by itself: the mode comes
-/// from configuration only. `Ask*` modes model "ask before doing X": the app
-/// asks the user first, and a call that was not approved is **denied** with
-/// an explanatory error rather than silently allowed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PermissionMode {
-    /// Only read-class tools.
     ReadOnly,
-    /// Read + write/edit inside the workspace; no shell.
-    WorkspaceWrite,
-    /// Read; writes ask first (shell is not allowed).
-    AskBeforeWrite,
-    /// Read + write; shell asks first.
-    AskBeforeShell,
-    /// Everything the master switches (`allow_shell`, target set) permit.
-    FullAuto,
+    #[default]
+    Ask,
+    Auto,
 }
 
 impl PermissionMode {
-    /// Parse the `sandbox.permission_mode` config value.
-    pub fn parse(raw: &str) -> Option<PermissionMode> {
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::Ask, Self::Auto];
+
+    pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "read-only" | "readonly" => Some(PermissionMode::ReadOnly),
-            "workspace-write" => Some(PermissionMode::WorkspaceWrite),
-            "ask-before-write" => Some(PermissionMode::AskBeforeWrite),
-            "ask-before-shell" => Some(PermissionMode::AskBeforeShell),
-            "full-auto" | "fullauto" => Some(PermissionMode::FullAuto),
+            "read-only" | "readonly" => Some(Self::ReadOnly),
+            "ask" | "manual" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            PermissionMode::ReadOnly => "read-only",
-            PermissionMode::WorkspaceWrite => "workspace-write",
-            PermissionMode::AskBeforeWrite => "ask-before-write",
-            PermissionMode::AskBeforeShell => "ask-before-shell",
-            PermissionMode::FullAuto => "full-auto",
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
         }
     }
 
-    /// Backward-compatible default for configs without `permission_mode`:
-    /// auto_approve + allow_shell enables full-auto, as it did originally.
-    /// Callers can select `ask-before-shell` explicitly to require approval.
-    pub fn from_legacy_flags(auto_approve: bool, allow_shell: bool) -> PermissionMode {
-        match (auto_approve, allow_shell) {
-            (false, _) => PermissionMode::AskBeforeWrite,
-            (true, true) => PermissionMode::FullAuto,
-            (true, false) => PermissionMode::WorkspaceWrite,
-        }
-    }
-
-    /// The mode once the user has said yes to what this mode asks about: the
-    /// `ask-*` modes become the mode that simply allows those kinds. Every
-    /// other mode is unchanged, so approving never grants anything a mode
-    /// forbids outright.
-    pub fn approved(self) -> PermissionMode {
+    pub fn label(self) -> &'static str {
         match self {
-            PermissionMode::AskBeforeWrite => PermissionMode::WorkspaceWrite,
-            PermissionMode::AskBeforeShell => PermissionMode::FullAuto,
-            other => other,
+            Self::ReadOnly => "Read Only",
+            Self::Ask => "Ask First",
+            Self::Auto => "Auto",
         }
     }
 
-    /// Whether `kind` is allowed outright by this mode.
-    pub fn allows(self, kind: ToolKind) -> bool {
-        // No mode (not even full-auto) grants unattended web access.
-        if kind == ToolKind::Web {
-            return false;
-        }
+    pub fn description(self) -> &'static str {
         match self {
-            PermissionMode::ReadOnly => kind == ToolKind::Read,
-            PermissionMode::WorkspaceWrite => kind != ToolKind::Shell,
-            PermissionMode::AskBeforeWrite => kind == ToolKind::Read,
-            PermissionMode::AskBeforeShell => kind != ToolKind::Shell,
-            PermissionMode::FullAuto => true,
-        }
-    }
-
-    /// True when this mode asks the user before running `kind`. Without an
-    /// approval, `authorize` turns these into denials.
-    pub fn asks(self, kind: ToolKind) -> bool {
-        if kind == ToolKind::Web {
-            return self != Self::ReadOnly;
-        }
-        !self.allows(kind)
-            && match (self, kind) {
-                (PermissionMode::AskBeforeWrite, ToolKind::Write)
-                | (PermissionMode::AskBeforeWrite, ToolKind::Edit)
-                | (PermissionMode::AskBeforeShell, ToolKind::Shell) => true,
-                _ => false,
+            Self::ReadOnly => "Read and list permitted project files only.",
+            Self::Ask => {
+                "Review writes, edits and commands. Shell commands can change workspace files."
             }
-    }
-
-    /// How to change the mode so `kind` becomes allowed.
-    pub fn remedy(self) -> &'static str {
-        match self {
-            PermissionMode::ReadOnly => {
-                "use 'workspace-write' to allow file tools or 'full-auto' to also allow shell"
+            Self::Auto => {
+                "Run protected offline commands and change files automatically. Network, web and Full Access always ask."
             }
-            PermissionMode::WorkspaceWrite => {
-                "shell additionally needs 'full-auto' (and sandbox.allow_shell = true)"
-            }
-            PermissionMode::AskBeforeWrite | PermissionMode::AskBeforeShell => {
-                "set 'workspace-write' (file tools) or 'full-auto' (file tools + shell) explicitly in config.json"
-            }
-            PermissionMode::FullAuto => "check sandbox.allow_shell in config.json",
         }
     }
 }
 
-/// Refuse `kind` unless the configured mode allows it. The error text tells
-/// the model (and the user) exactly which knob to change.
-pub(crate) fn authorize(mode: PermissionMode, kind: ToolKind) -> Result<()> {
-    if mode.allows(kind) {
-        return Ok(());
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny(&'static str),
+}
+
+impl Sandbox {
+    pub fn tools_enabled(&self) -> bool {
+        self.agent_enabled && self.config.enabled && self.has_target()
     }
-    if mode.asks(kind) {
-        return Err(anyhow::anyhow!(
-            "permission denied: '{}' requires the user's approval (mode '{}') and was not approved. {}",
-            kind.as_str(),
-            mode.as_str(),
-            mode.remedy()
-        ));
+
+    /// A network request is a different capability from an offline command.
+    /// Paths and chat grants are checked only after resolving the actual file.
+    pub fn decision(&self, kind: ToolKind, network: bool) -> Decision {
+        use Decision::*;
+        if !self.tools_enabled() {
+            return Deny("agent tools are disabled or no workspace is selected");
+        }
+        if kind == ToolKind::Read {
+            return Allow;
+        }
+        if self.config.permission_mode == PermissionMode::ReadOnly {
+            return Deny("read-only mode only permits reading project files");
+        }
+        if kind == ToolKind::Web {
+            return if self.web_enabled {
+                Ask
+            } else {
+                Deny("web tools are disabled — use /web")
+            };
+        }
+        if kind == ToolKind::Shell {
+            if !self.config.allow_shell {
+                return Deny("shell disabled by configuration (allow_shell or legacy mode)");
+            }
+            if network && !self.network_requests {
+                return Deny("shell network is off — /network off forbids requests");
+            }
+            match &self.shell {
+                ShellStatus::Unchecked => return Deny("shell protection has not been checked"),
+                ShellStatus::Blocked(_) => return Deny("shell blocked — see /sandbox"),
+                ShellStatus::FullAccess if self.config.os_isolation != OsIsolation::Off => {
+                    return Deny("Full Access requires explicit isolation off");
+                }
+                ShellStatus::Available { .. } if self.config.os_isolation != OsIsolation::Auto => {
+                    return Deny("shell isolation setting changed — check protection again");
+                }
+                ShellStatus::FullAccess if !network => {
+                    return Deny("Full Access requires an explicit network request and reason");
+                }
+                ShellStatus::Available {
+                    network_error: Some(_),
+                } if network => {
+                    return Deny("shell network requests blocked — see /sandbox");
+                }
+                _ => {}
+            }
+            if network {
+                return Ask;
+            }
+        }
+        match self.config.permission_mode {
+            PermissionMode::Auto => Allow,
+            _ => Ask,
+        }
     }
-    Err(anyhow::anyhow!(
-        "permission denied: '{}' is not allowed in permission mode '{}'. {}",
-        kind.as_str(),
-        mode.as_str(),
-        mode.remedy()
-    ))
+
+    pub fn offers(&self, kind: ToolKind) -> bool {
+        let network = kind == ToolKind::Shell && self.shell == ShellStatus::FullAccess;
+        !matches!(self.decision(kind, network), Decision::Deny(_))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Decision::*;
+    use super::ToolKind::*;
     use super::*;
 
     #[test]
-    fn mode_parses_all_documented_names() {
-        for name in [
-            "read-only",
-            "workspace-write",
-            "ask-before-write",
-            "ask-before-shell",
-            "full-auto",
+    fn all_permission_rows_and_disabled_states() {
+        let mut sandbox = Sandbox::with_root(std::env::temp_dir());
+        sandbox.web_enabled = true;
+        sandbox.shell = ShellStatus::Available {
+            network_error: None,
+        };
+        let actions = [
+            (Read, false),
+            (Write, false),
+            (Edit, false),
+            (Shell, false),
+            (Shell, true),
+            (Web, false),
+        ];
+        for (mode, expected) in [
+            (
+                PermissionMode::ReadOnly,
+                ["allow", "deny", "deny", "deny", "deny", "deny"],
+            ),
+            (
+                PermissionMode::Ask,
+                ["allow", "ask", "ask", "ask", "ask", "ask"],
+            ),
+            (
+                PermissionMode::Auto,
+                ["allow", "allow", "allow", "allow", "ask", "ask"],
+            ),
         ] {
-            assert_eq!(PermissionMode::parse(name).unwrap().as_str(), name);
+            sandbox.config.permission_mode = mode;
+            for ((kind, network), expected) in actions.into_iter().zip(expected) {
+                let result = match sandbox.decision(kind, network) {
+                    Allow => "allow",
+                    Ask => "ask",
+                    Deny(_) => "deny",
+                };
+                assert_eq!(result, expected, "{mode:?} {kind:?} {network}");
+                assert_eq!(sandbox.offers(kind), result != "deny");
+            }
         }
-        assert_eq!(
-            PermissionMode::parse("FULL-AUTO"),
-            Some(PermissionMode::FullAuto)
-        );
-        assert_eq!(PermissionMode::parse("yolo"), None);
-        assert_eq!(PermissionMode::parse(""), None);
-    }
-
-    #[test]
-    fn modes_gate_capability_classes() {
-        assert!(PermissionMode::ReadOnly.allows(ToolKind::Read));
-        assert!(!PermissionMode::ReadOnly.allows(ToolKind::Write));
-        assert!(!PermissionMode::ReadOnly.allows(ToolKind::Shell));
-
-        assert!(PermissionMode::WorkspaceWrite.allows(ToolKind::Write));
-        assert!(PermissionMode::WorkspaceWrite.allows(ToolKind::Edit));
-        assert!(!PermissionMode::WorkspaceWrite.allows(ToolKind::Shell));
-
-        assert!(PermissionMode::AskBeforeShell.allows(ToolKind::Write));
-        assert!(!PermissionMode::AskBeforeShell.allows(ToolKind::Shell));
-        assert!(PermissionMode::AskBeforeShell.asks(ToolKind::Shell));
-        assert!(!PermissionMode::WorkspaceWrite.asks(ToolKind::Shell));
-
-        assert!(PermissionMode::FullAuto.allows(ToolKind::Shell));
-    }
-
-    #[test]
-    fn approval_grants_exactly_what_the_ask_modes_ask_about() {
-        let write = PermissionMode::AskBeforeWrite.approved();
-        assert!(write.allows(ToolKind::Write) && write.allows(ToolKind::Edit));
-        assert!(
-            !write.allows(ToolKind::Shell),
-            "shell was never asked about"
-        );
-        assert!(PermissionMode::AskBeforeShell
-            .approved()
-            .allows(ToolKind::Shell));
-        // Modes that do not ask are untouched: approving can't widen them.
-        for mode in [
-            PermissionMode::ReadOnly,
-            PermissionMode::WorkspaceWrite,
-            PermissionMode::FullAuto,
-        ] {
-            assert_eq!(mode.approved(), mode);
-        }
-    }
-
-    #[test]
-    fn legacy_flags_map_to_modes_without_changing_old_behavior() {
-        // auto_approve + allow_shell (the historical defaults) stay full-auto.
-        assert_eq!(
-            PermissionMode::from_legacy_flags(true, true),
-            PermissionMode::FullAuto
-        );
-        assert_eq!(
-            PermissionMode::from_legacy_flags(true, false),
-            PermissionMode::WorkspaceWrite
-        );
-        assert_eq!(
-            PermissionMode::from_legacy_flags(false, true),
-            PermissionMode::AskBeforeWrite
-        );
-        assert_eq!(
-            PermissionMode::from_legacy_flags(false, false),
-            PermissionMode::AskBeforeWrite
-        );
-    }
-
-    #[test]
-    fn every_agent_tool_maps_to_a_capability_class() {
-        for tool in crate::tools::all_tools() {
-            assert!(
-                ToolKind::from_tool_name(&tool.name).is_some(),
-                "tool '{}' has no permission class",
-                tool.name
+        sandbox.config.allow_shell = false;
+        for (kind, network) in actions {
+            assert_eq!(
+                matches!(sandbox.decision(kind, network), Deny(_)),
+                kind == Shell
             );
         }
-        assert_eq!(ToolKind::from_tool_name("read_file"), Some(ToolKind::Read));
-        assert_eq!(ToolKind::from_tool_name("list_files"), Some(ToolKind::Read));
-        assert_eq!(
-            ToolKind::from_tool_name("write_file"),
-            Some(ToolKind::Write)
-        );
-        assert_eq!(ToolKind::from_tool_name("edit_file"), Some(ToolKind::Edit));
-        assert_eq!(ToolKind::from_tool_name("bash"), Some(ToolKind::Shell));
-        assert_eq!(ToolKind::from_tool_name("nope"), None);
+        sandbox.config.allow_shell = true;
+        for gate in 0..3 {
+            let mut disabled = sandbox.clone();
+            match gate {
+                0 => disabled.agent_enabled = false,
+                1 => disabled.config.enabled = false,
+                _ => disabled.config.workspace_root.clear(),
+            }
+            for (kind, network) in actions {
+                assert!(matches!(disabled.decision(kind, network), Deny(_)));
+                assert!(!disabled.offers(kind));
+            }
+        }
     }
 
     #[test]
-    fn denial_mentions_the_config_knob() {
-        let err = authorize(PermissionMode::ReadOnly, ToolKind::Write).unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
-        assert!(err.to_string().contains("read-only"));
-        assert!(err.to_string().contains("workspace-write"));
+    fn shell_status_never_grants_permission() {
+        let mut sandbox = Sandbox::with_root(std::env::temp_dir());
+        sandbox.config.permission_mode = PermissionMode::Auto;
+        for state in [
+            ShellStatus::Unchecked,
+            ShellStatus::Blocked("missing".into()),
+        ] {
+            sandbox.shell = state;
+            assert!(!sandbox.offers(Shell));
+            assert_eq!(sandbox.decision(Write, false), Allow);
+        }
+        sandbox.shell = ShellStatus::Available {
+            network_error: Some("network blocked".into()),
+        };
+        assert_eq!(sandbox.decision(Shell, false), Allow);
+        assert!(matches!(sandbox.decision(Shell, true), Deny(_)));
+        sandbox.config.os_isolation = OsIsolation::Off;
+        assert!(matches!(sandbox.decision(Shell, false), Deny(_)));
+        sandbox.shell = ShellStatus::FullAccess;
+        assert!(matches!(sandbox.decision(Shell, false), Deny(_)));
+        assert_eq!(sandbox.decision(Shell, true), Ask);
+        sandbox.network_requests = false;
+        assert!(!sandbox.offers(Shell));
+        assert!(matches!(sandbox.decision(Shell, true), Deny(_)));
     }
 }

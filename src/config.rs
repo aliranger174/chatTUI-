@@ -108,8 +108,9 @@ pub struct SandboxConfigFile {
     pub enabled: bool,
     #[serde(default, alias = "target_dir")]
     pub workspace_root: String,
-    #[serde(default = "default_true")]
-    pub auto_approve: bool,
+    /// Legacy compatibility only. Missing and false have different meanings.
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
     #[serde(default = "default_true")]
     pub allow_shell: bool,
     /// Hard timeout in seconds for agent shell commands. The command's
@@ -117,16 +118,10 @@ pub struct SandboxConfigFile {
     /// the agent can never be blocked indefinitely.
     #[serde(default = "default_shell_timeout_secs")]
     pub shell_timeout_secs: u64,
-    /// Explicit permission mode: "read-only", "workspace-write",
-    /// "ask-before-write", "ask-before-shell" or "full-auto". When unset,
-    /// the mode is derived from the legacy flags: the default true/true
-    /// combination allows shell without approval, as before.
+    /// read-only, ask (default), auto, or a legacy spelling.
     #[serde(default)]
     pub permission_mode: Option<String>,
-    /// Kernel-level isolation for shell commands: "auto" (default — apply
-    /// it when the Linux kernel supports it, warn honestly otherwise),
-    /// "require" (refuse shell commands when unavailable), or "off"
-    /// (never apply; commands run with full user privileges).
+    /// auto and require need a protected shell. Only off requests Full Access.
     #[serde(default)]
     pub os_isolation: Option<String>,
     /// Extra sensitive file names appended to the built-in policy. An entry
@@ -149,7 +144,7 @@ impl Default for SandboxConfigFile {
         Self {
             enabled: true,
             workspace_root: String::new(),
-            auto_approve: true,
+            auto_approve: None,
             allow_shell: true,
             shell_timeout_secs: default_shell_timeout_secs(),
             permission_mode: None,
@@ -1082,12 +1077,12 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_config_defaults_are_backward_compatible() {
-        // A config without sandbox keys keeps the legacy flags, which map
-        // to full-auto when no permission mode is explicitly set.
+    fn missing_legacy_approval_stays_distinct_from_false() {
         let config: Config = serde_json::from_str("{}").unwrap();
+        let legacy: Config = serde_json::from_str(r#"{"sandbox":{"auto_approve":false}}"#).unwrap();
+        assert_eq!(legacy.sandbox.auto_approve, Some(false));
         assert!(config.sandbox.enabled);
-        assert!(config.sandbox.auto_approve);
+        assert_eq!(config.sandbox.auto_approve, None);
         assert!(config.sandbox.allow_shell);
         assert_eq!(config.sandbox.shell_timeout_secs, 300);
         assert_eq!(config.sandbox.permission_mode, None);

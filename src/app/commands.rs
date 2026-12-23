@@ -3,7 +3,9 @@
 
 use crate::api::providers::{validate_effort, validate_model_id};
 use crate::api::types::ReasoningEffort;
-use crate::app::{App, Cell, Overlay};
+use crate::app::{App, Cell, Overlay, ShellProbe};
+use crate::sandbox::os_isolation::{self, ShellStatus};
+use crate::sandbox::permissions::{Decision, PermissionMode, ToolKind};
 
 pub struct SlashCmd {
     pub name: &'static str,
@@ -53,19 +55,19 @@ pub const SLASH_COMMANDS: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/network",
-        desc: "Toggle shell network access for this run",
+        desc: "Shell network requests [ask | off]",
     },
     SlashCmd {
         name: "/web",
-        desc: "Toggle web tools for this run",
+        desc: "Toggle web tools (approval per request)",
     },
     SlashCmd {
-        name: "/approve",
-        desc: "Toggle tool approval: auto / manual",
+        name: "/permissions",
+        desc: "Choose a mode [read-only | ask | auto]",
     },
     SlashCmd {
         name: "/sandbox",
-        desc: "Show or set agent target dir",
+        desc: "Show protection or set workspace [path]",
     },
     SlashCmd {
         name: "/quit",
@@ -234,32 +236,27 @@ impl App {
             "/history" => self.open_history(),
             "/code" => self.open_code(),
             "/agent" => {
-                self.agent_mode = !self.agent_mode;
-                let status = if self.agent_mode {
-                    "enabled"
+                self.sandbox.toggle_agent();
+                self.push_notice(if !self.sandbox.agent_enabled {
+                    "Agent off · all tools disabled".into()
+                } else if !self.sandbox.config.enabled {
+                    "Agent on · sandbox disabled by configuration · all tools off".into()
+                } else if !self.sandbox.has_target() {
+                    "Agent on · select a workspace with /sandbox <path> to enable tools".into()
                 } else {
-                    "disabled"
-                };
-                self.push_notice(format!("agent mode {}", status));
-                if self.agent_mode && !self.config.sandbox.enabled {
-                    self.push_notice(
-                        "sandbox is disabled in config.json - tools will not work".into(),
-                    );
-                } else if self.agent_mode && !self.sandbox.has_target() {
-                    self.push_notice(
-                        "no target directory — set one with /sandbox <path> before agent writes"
-                            .into(),
-                    );
-                }
+                    "Agent on".into()
+                });
             }
             "/network" => {
-                if !argument.is_empty() {
-                    self.push_error(
-                        "use /network without arguments to toggle shell network access".into(),
-                    );
-                    return;
+                match argument.to_ascii_lowercase().as_str() {
+                    "" => {}
+                    "ask" => self.sandbox.network_requests = true,
+                    "off" => self.sandbox.network_requests = false,
+                    _ => {
+                        self.push_error("Use /network ask or /network off".into());
+                        return;
+                    }
                 }
-                self.sandbox.network_enabled = !self.sandbox.network_enabled;
                 self.push_network_status();
             }
             "/web" => {
@@ -270,39 +267,26 @@ impl App {
                 self.sandbox.web_enabled = !self.sandbox.web_enabled;
                 self.push_web_status();
             }
-            "/approve" => {
-                // No argument toggles; naming the mode sets it, so a typed
-                // `/approve manual` can never flip the wrong way.
-                let manual = match argument.to_ascii_lowercase().as_str() {
-                    "" => !self.manual_approval,
-                    "manual" => true,
-                    "auto" => false,
-                    other => {
-                        self.push_error(format!(
-                            "unknown approval mode: '{other}' — use /approve, /approve auto or /approve manual"
-                        ));
-                        return;
-                    }
-                };
-                self.manual_approval = manual;
-                let notice = if manual {
-                    "approval: manual — you will be asked before the agent writes or edits files or runs shell commands (y approve, n deny)"
+            "/permissions" => {
+                if argument.is_empty() {
+                    self.open_permissions();
+                } else if let Some(mode) = PermissionMode::parse(&argument) {
+                    self.set_permission_mode(mode);
                 } else {
-                    "approval: auto — no extra prompts (web requests and ask-before-* permission modes still require approval)"
-                };
-                self.push_notice(notice.into());
+                    self.push_error(
+                        "Use /permissions to choose a mode, or specify read-only, ask or auto"
+                            .into(),
+                    );
+                }
             }
             "/sandbox" => {
-                if argument.is_empty() {
-                    self.push_sandbox_status();
-                } else if let Err(error) = self.set_sandbox_target(&argument) {
-                    self.push_error(error);
-                } else {
-                    self.push_notice(format!(
-                        "sandbox target set to {}",
-                        self.sandbox.config.workspace_root.display()
-                    ));
+                if !argument.is_empty() {
+                    if let Err(error) = self.set_sandbox_target(&argument) {
+                        self.push_error(error);
+                        return;
+                    }
                 }
+                self.push_sandbox_status();
             }
             "/model" => {
                 if argument.is_empty() {
@@ -367,69 +351,129 @@ impl App {
         }
     }
 
+    pub(super) fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.sandbox.set_mode(mode);
+        self.push_notice(format!(
+            "{} · {} {}",
+            mode.label(),
+            mode.description(),
+            self.sandbox.shell_label()
+        ));
+    }
+
     pub fn set_sandbox_target(&mut self, raw: &str) -> Result<(), String> {
-        match self.sandbox.set_target(raw) {
-            Ok(path) => {
-                self.config.sandbox.workspace_root = path.display().to_string();
-                Ok(())
+        let previous = self.sandbox.config.workspace_root.clone();
+        let path = self
+            .sandbox
+            .set_target(raw)
+            .map_err(|error| error.to_string())?;
+        if path != previous {
+            self.shell_probe = None;
+        }
+        self.config.sandbox.workspace_root = path.display().to_string();
+        Ok(())
+    }
+
+    /// Start or collect the bounded capability check without waiting on the UI thread.
+    pub async fn poll_shell(&mut self) -> bool {
+        if !self.sandbox.tools_enabled()
+            || !self.sandbox.config.allow_shell
+            || self.sandbox.config.permission_mode == PermissionMode::ReadOnly
+        {
+            self.shell_probe = None;
+            return false;
+        }
+        if let Some(probe) = &mut self.shell_probe {
+            if !probe.task.is_finished() {
+                return false;
             }
-            Err(error) => Err(error.to_string()),
+            self.sandbox.shell = (&mut probe.task)
+                .await
+                .unwrap_or_else(|_| ShellStatus::Blocked("Protection check failed".into()));
+            self.shell_probe = None;
+            self.report_shell_failure();
+            return true;
+        }
+        if self.sandbox.shell == ShellStatus::Unchecked {
+            let workspace = self.sandbox.config.workspace_root.clone();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancel.clone();
+            let task = tokio::task::spawn_blocking(move || os_isolation::probe(&workspace, &flag));
+            self.shell_probe = Some(ShellProbe { task, cancel });
+        }
+        false
+    }
+
+    pub(super) fn report_shell_failure(&mut self) {
+        match &self.sandbox.shell {
+            ShellStatus::Blocked(reason) => {
+                let problem = if reason.starts_with("Network isolation failed") {
+                    "Network isolation failed"
+                } else {
+                    "Protection failed"
+                };
+                self.push_error(format!(
+                    "Shell blocked. {problem}. Permitted file tools still work. See /sandbox."
+                ));
+            }
+            ShellStatus::Available {
+                network_error: Some(_),
+            } => self.push_error(
+                "Shell network requests blocked. Offline commands still work. See /sandbox.".into(),
+            ),
+            _ => {}
         }
     }
 
     fn push_sandbox_status(&mut self) {
-        let root = if self.sandbox.has_target() {
-            self.sandbox.config.workspace_root.display().to_string()
+        let sandbox = &self.sandbox;
+        let workspace = if sandbox.has_target() {
+            sandbox.config.workspace_root.display().to_string()
         } else {
-            "(unset — /sandbox <path>)".to_string()
+            "No workspace · /sandbox <path>".into()
         };
-        let status = if self.sandbox.config.enabled {
-            "enabled"
+        let backend = sandbox.config.os_isolation.backend();
+        let mode = sandbox.config.permission_mode.label();
+        let shell = sandbox.shell_label();
+        let network = if sandbox.network_requests {
+            "ask"
         } else {
-            "disabled"
+            "off"
         };
-        let agent = if self.agent_mode { "on" } else { "off" };
-        let approval = if self.manual_approval {
-            "manual"
+        let web = if sandbox.offers(ToolKind::Web) {
+            "ask"
         } else {
-            "auto"
+            "off"
         };
-        self.push_notice(format!(
-            "sandbox: {status} | agent: {agent} | root: {root} | mode: {} | shell: {} | shell-timeout: {}s | os-isolation: {} | auto-approve: {} | approval: {approval}",
-            self.sandbox.config.permission_mode.as_str(),
-            self.sandbox.config.allow_shell,
-            self.sandbox.config.effective_shell_timeout().as_secs(),
-            self.sandbox.config.os_isolation.as_str(),
-            self.sandbox.config.auto_approve
-        ));
-        self.push_network_status();
-        self.push_web_status();
-        if !self.sandbox.has_target() {
-            self.push_notice(
-                "agent tools will not write until a target is set with /sandbox <dir>".into(),
-            );
-        }
+        let timeout = sandbox.config.effective_shell_timeout().as_secs();
+        let detail = match &sandbox.shell {
+            ShellStatus::Blocked(reason) |
+            ShellStatus::Available { network_error: Some(reason) } => format!(" · {reason}. Reselect the workspace to check again."),
+            ShellStatus::FullAccess => " · Each command needs an explicit network request and approval. It can access all your files and the network.".into(),
+            _ => String::new(),
+        };
+        self.push_notice(format!("{workspace} · {mode} · {shell} · {backend} · {timeout}s · network {network} · web {web}{detail}"));
     }
 
     fn push_network_status(&mut self) {
-        let state = if self.sandbox.network_enabled { "on" } else { "off" };
+        let state = if self.sandbox.network_requests {
+            "ask · approval per command"
+        } else {
+            "off · requests forbidden"
+        };
         self.push_notice(format!(
-            "shell network: {state} — /network to toggle (web tools use /web)"
+            "Shell network {state}. {}. Web tools and model connections are separate.",
+            self.sandbox.shell_label()
         ));
-        if !self.sandbox.network_enabled {
-            self.push_notice("network off requires OS syscall isolation; shell commands will be refused if it is unavailable or disabled".into());
-        }
     }
 
     fn push_web_status(&mut self) {
         let message = if !self.sandbox.web_enabled {
-            "web off — /web to enable".into()
-        } else if !self.agent_mode {
-            "web on, but agent tools are off — use /agent".into()
-        } else if let Err(error) = self.sandbox.check_web_access() {
-            format!("web on, but {error}")
+            "Web off · /web to enable".into()
+        } else if let Decision::Deny(reason) = self.sandbox.decision(ToolKind::Web, false) {
+            format!("Web on, but {reason}")
         } else {
-            "web on — web_search sends approved queries to Bing; fetch_url reads approved public URLs. Queries, URLs and results are saved in this chat.".into()
+            "Web on · Approve each Bing search or public HTTPS fetch. Queries, URLs and results are saved in this chat.".into()
         };
         self.push_notice(message);
     }
@@ -444,6 +488,7 @@ impl App {
             return;
         }
         let saved = self.sessions.new_session();
+        self.sandbox.reset_chat();
         self.rebuild_cells();
         self.report_save(saved);
         self.scroll_from_bottom = 0;
@@ -640,20 +685,115 @@ mod tests {
     }
 
     #[test]
-    fn network_command_toggles_session_state() {
+    fn redesign_loads_modes_without_widening_legacy_restrictions() {
+        for (settings, mode, shell) in [
+            (r#"{}"#, "ask", true),
+            (r#"{"auto_approve":false}"#, "ask", false),
+            (r#"{"auto_approve":true}"#, "auto", true),
+            (
+                r#"{"auto_approve":true,"allow_shell":false}"#,
+                "auto",
+                false,
+            ),
+            (r#"{"permission_mode":"read-only"}"#, "read-only", true),
+            (r#"{"permission_mode":"readonly"}"#, "read-only", true),
+            (
+                r#"{"permission_mode":"ask","auto_approve":false}"#,
+                "ask",
+                true,
+            ),
+            (
+                r#"{"permission_mode":"auto","allow_shell":false}"#,
+                "auto",
+                false,
+            ),
+            (r#"{"permission_mode":"workspace-write"}"#, "auto", false),
+            (r#"{"permission_mode":"ask-before-write"}"#, "ask", false),
+            (r#"{"permission_mode":"ask-before-shell"}"#, "ask", true),
+            (r#"{"permission_mode":"FULL-AUTO"}"#, "auto", true),
+            (r#"{"permission_mode":"fullauto"}"#, "auto", true),
+            (r#"{"permission_mode":"unknown"}"#, "read-only", true),
+        ] {
+            let config = serde_json::from_str(&format!(r#"{{"sandbox":{settings}}}"#)).unwrap();
+            let mut app = App::new(config, SessionManager::for_tests());
+            assert_eq!(
+                app.sandbox.config.permission_mode.as_str(),
+                mode,
+                "{settings}"
+            );
+            assert_eq!(app.sandbox.config.allow_shell, shell, "{settings}");
+            if settings.contains("unknown") {
+                assert!(app
+                    .cells
+                    .iter()
+                    .any(|cell| matches!(cell, Cell::Error(text) if text.contains("Read Only"))));
+            }
+            if settings.contains("ask-before-shell") {
+                assert!(app
+                    .cells
+                    .iter()
+                    .any(|cell| matches!(cell, Cell::Notice(text) if text.contains("edit"))));
+            }
+            app.run_command("/permissions auto");
+            assert_eq!(app.sandbox.config.allow_shell, shell, "{settings}");
+        }
+    }
+
+    #[test]
+    fn permissions_command_completes_and_opens_without_changing_the_mode() {
         let mut app = test_app();
-        assert!(app.sandbox.network_enabled);
-        app.composer = "/network".into();
+        app.sandbox.set_mode(PermissionMode::Auto);
+        app.composer = "/perm".into();
+        app.accept_slash();
+        assert_eq!(app.composer, "/permissions ");
         app.submit();
-        assert!(!app.sandbox.network_enabled);
-        assert!(app.cells.iter().any(|cell| matches!(cell, Cell::Notice(text) if text.contains("shell network: off"))));
-        app.composer = "/network".into();
-        app.submit();
-        assert!(app.sandbox.network_enabled);
-        assert!(app.cells.iter().any(|cell| matches!(cell, Cell::Notice(text) if text.contains("shell network: on"))));
-        app.composer = "/network extra".into();
-        app.submit();
-        assert!(app.sandbox.network_enabled);
+        assert_eq!(app.overlay, Some(Overlay::Permissions { selected: 2 }));
+        assert!(app.composer.is_empty());
+        assert!(app.cells.is_empty());
+        assert_eq!(app.sandbox.config.permission_mode, PermissionMode::Auto);
+        assert!(app.sessions.current().messages.is_empty());
+        assert!(!SLASH_COMMANDS.iter().any(|cmd| cmd.name == "/approve"));
+    }
+
+    #[test]
+    fn permissions_command_accepts_direct_modes_and_resets_on_chat_or_workspace_change() {
+        let mut app = test_app();
+        for (argument, mode) in [
+            ("auto", "auto"),
+            ("read-only", "read-only"),
+            ("manual", "ask"),
+            ("readonly", "read-only"),
+            ("ask", "ask"),
+            ("AUTO", "auto"),
+        ] {
+            app.composer = format!("/permissions {argument}");
+            app.submit();
+            assert_eq!(app.sandbox.config.permission_mode.as_str(), mode);
+            assert!(app.overlay.is_none());
+        }
+        app.sessions.add_message("user", "hello").unwrap();
+        app.new_chat();
+        assert_eq!(app.sandbox.config.permission_mode.as_str(), "ask");
+        app.run_command("/permissions read-only");
+        app.set_sandbox_target(std::env::temp_dir().to_str().unwrap())
+            .unwrap();
+        assert_eq!(app.sandbox.config.permission_mode.as_str(), "ask");
+    }
+
+    #[test]
+    fn network_command_reports_and_sets_request_policy() {
+        let mut app = test_app();
+        for (command, requests) in [
+            ("/network", true),
+            ("/network off", false),
+            ("/network", false),
+            ("/network ask", true),
+            ("/network on", true),
+        ] {
+            app.run_command(command);
+            assert_eq!(app.sandbox.network_requests, requests);
+            assert!(!app.sandbox.web_enabled);
+        }
         assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
     }
 
@@ -816,50 +956,71 @@ mod tests {
     #[test]
     fn agent_toggle_works() {
         let mut app = test_app();
-        let initial = app.agent_mode;
+        let initial = app.sandbox.agent_enabled;
         app.composer = "/agent".into();
         app.submit();
-        assert_ne!(app.agent_mode, initial);
+        assert_ne!(app.sandbox.agent_enabled, initial);
         assert!(matches!(app.cells.last(), Some(Cell::Notice(_))));
     }
 
     #[test]
-    fn approve_toggles_between_auto_and_manual() {
+    fn agent_without_a_workspace_shows_next_step_without_backend_details() {
         let mut app = test_app();
-        assert!(!app.manual_approval, "tools start in auto");
-        app.composer = "/approve".into();
-        app.submit();
-        assert!(app.manual_approval);
-        assert!(matches!(
-            app.cells.last(),
-            Some(Cell::Notice(text)) if text.contains("manual")
-        ));
-        app.composer = "/approve".into();
-        app.submit();
-        assert!(!app.manual_approval);
-        assert!(matches!(
-            app.cells.last(),
-            Some(Cell::Notice(text)) if text.contains("auto")
-        ));
+        app.sandbox.agent_enabled = false;
+        app.run_command("/agent");
+        let backend = app.sandbox.config.os_isolation.backend();
+        assert!(matches!(app.cells.last(), Some(Cell::Notice(text))
+            if text.contains("/sandbox <path>") && !text.contains(backend)));
     }
 
     #[test]
-    fn approve_with_a_mode_sets_it_instead_of_toggling() {
-        let mut app = test_app();
-        for _ in 0..2 {
-            app.composer = "/approve manual".into();
-            app.submit();
-            assert!(app.manual_approval, "naming manual twice must stay manual");
-        }
-        app.composer = "/approve AUTO".into();
-        app.submit();
-        assert!(!app.manual_approval);
+    fn invalid_approval_and_isolation_fail_closed() {
+        let config = serde_json::from_str(r#"{"sandbox":{"os_isolation":"unknown"}}"#).unwrap();
+        let mut app = App::new(config, SessionManager::for_tests());
+        assert!(matches!(app.sandbox.shell, ShellStatus::Blocked(_)));
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Error(text)) if text.contains("os_isolation"))
+        );
+        app.run_command("/permissions sometimes");
+        assert_eq!(app.sandbox.config.permission_mode, PermissionMode::Ask);
+        assert!(app.overlay.is_none());
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Error(text)) if text.contains("/permissions"))
+        );
+    }
 
-        // Anything else is reported and changes nothing.
-        app.composer = "/approve sometimes".into();
-        app.submit();
-        assert!(!app.manual_approval);
-        assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn blocked_shell_keeps_files_available_and_can_be_rechecked() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        let root = std::env::temp_dir().join(format!("chatTUI-probe-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        app.set_sandbox_target(root.to_str().unwrap()).unwrap();
+        app.sandbox.shell =
+            ShellStatus::Blocked("Network isolation failed. backend diagnostic".into());
+        app.report_shell_failure();
+        assert!(
+            matches!(app.cells.last(), Some(crate::app::Cell::Error(text)) if text.contains("Network isolation failed") && !text.contains("backend diagnostic"))
+        );
+        assert!(app.sandbox.offers(ToolKind::Write));
+        assert!(!app.sandbox.offers(ToolKind::Shell));
+        app.run_command("/sandbox");
+        assert!(
+            matches!(app.cells.last(), Some(crate::app::Cell::Notice(text)) if text.contains("backend diagnostic") && text.contains("Ask First"))
+        );
+        app.set_sandbox_target(root.to_str().unwrap()).unwrap();
+        assert_eq!(app.sandbox.shell, ShellStatus::Unchecked);
+        assert!(!app.poll_shell().await);
+        assert!(app.shell_probe.is_some());
+        let sub = root.join("changed");
+        std::fs::create_dir(&sub).unwrap();
+        app.set_sandbox_target(sub.to_str().unwrap()).unwrap();
+        assert!(app.shell_probe.is_none());
+        assert_eq!(app.sandbox.shell, ShellStatus::Unchecked);
+        app.sandbox.toggle_agent();
+        assert!(!app.poll_shell().await);
+        assert!(app.shell_probe.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -3,6 +3,9 @@
 
 pub mod web;
 
+use crate::api::types::ToolCall;
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// A tool the model can call.
@@ -23,15 +26,115 @@ impl ToolDefinition {
     }
 }
 
-/// All tools available in agent mode.
-///
-/// Every security-related claim here must match what the program actually
-/// enforces (see `src/sandbox/mod.rs` for the exact security model): file
-/// tools are workspace-restricted with a sensitive-file policy; `bash` has
-/// a filtered environment, a hard timeout (default 5 minutes — always enforced),
-/// and kernel-level isolation (filesystem + network + process restrictions)
-/// when the Linux kernel supports it — with an explicit, honest fallback
-/// where it does not.
+/// Decode the same strict argument types at the API boundary and immediately
+/// before running a tool. In particular, duplicate fields and nulls are errors.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Read {
+    pub path: String,
+    #[serde(default = "first_line")]
+    pub offset: usize,
+    #[serde(default = "read_limit")]
+    pub limit: usize,
+}
+
+fn first_line() -> usize {
+    1
+}
+fn read_limit() -> usize {
+    crate::sandbox::DEFAULT_READ_LIMIT
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Write {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    path: String,
+    old_string: String,
+    new_string: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bash {
+    pub command: String,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+pub enum Arguments {
+    Read(Read),
+    Change {
+        path: String,
+        old: Option<String>,
+        new: String,
+    },
+    List(String),
+    Bash(Bash),
+    Web(web::WebRequest),
+}
+
+impl Arguments {
+    pub fn parse(call: &ToolCall) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct List {
+            #[serde(default)]
+            path: String,
+        }
+        let args = &call.arguments;
+        ensure!(args.trim_start().starts_with('{'), "expected a JSON object");
+        ensure!(
+            crate::api::types::tool_arguments_fit(&call.name, args.len()),
+            "tool arguments too large"
+        );
+        let parsed = match call.name.as_str() {
+            "read_file" => serde_json::from_str(args).map(Self::Read),
+            "write_file" => serde_json::from_str::<Write>(args).map(|write| Self::Change {
+                path: write.path,
+                old: None,
+                new: write.content,
+            }),
+            "edit_file" => serde_json::from_str::<Edit>(args).map(|edit| Self::Change {
+                path: edit.path,
+                old: Some(edit.old_string),
+                new: edit.new_string,
+            }),
+            "list_files" => serde_json::from_str::<List>(args).map(|list| Self::List(list.path)),
+            "bash" => serde_json::from_str(args).map(Self::Bash),
+            "web_search" | "fetch_url" => {
+                return web::WebRequest::parse(&call.name, args).map(Self::Web)
+            }
+            _ => anyhow::bail!("unknown tool: {}", call.name),
+        }
+        .context("invalid or truncated JSON arguments — tool did not run")?;
+        if let Self::Bash(bash) = &parsed {
+            ensure!(
+                !bash.command.trim().is_empty() && !bash.command.contains('\0'),
+                "invalid shell command"
+            );
+            if bash.network {
+                ensure!(
+                    !bash.reason.trim().is_empty() && bash.reason.len() <= 240,
+                    "network access requires a reason of 1–240 bytes"
+                );
+            } else {
+                ensure!(bash.reason.is_empty(), "reason requires network: true");
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// The app filters these definitions against the effective sandbox policy.
 pub fn all_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
@@ -58,7 +161,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             "write_file",
-            "Create or overwrite a file inside the agent workspace. Prefer edit_file for targeted changes; write_file replaces the ENTIRE file, so for big files keep it to when a full rewrite is really what you want. The path must resolve inside the workspace root (including through symlinks); writing into .git/ or to sensitive files (.env*, key material) is refused. Parent directories are created automatically. The result reports the change as +added -removed lines. Requires a permission mode that allows writes ('workspace-write' or 'full-auto'); otherwise a permission-denied error is returned.",
+            "Create or overwrite a file inside the agent workspace. Prefer edit_file for targeted changes; write_file replaces the ENTIRE file, so for big files keep it to when a full rewrite is really what you want. The path must resolve inside the workspace root (including through symlinks); writing into .git/ or to sensitive files (.env*, key material) is refused. Parent directories are created automatically. The result reports the change as +added -removed lines. Ask First requires review of the complete replacement.",
             json!({
                 "type": "object",
                 "properties": {
@@ -76,7 +179,7 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             "edit_file",
-            "Edit a file inside the agent workspace by replacing exact old_string with new_string. old_string must match exactly (including whitespace) and appear exactly once. Keep edits small and targeted — one focused change per call. The result reports the change as +added -removed lines. The same workspace-path and sensitive-file restrictions as write_file apply, and write permission is required ('workspace-write' or 'full-auto').",
+            "Edit a file inside the agent workspace by replacing exact old_string with new_string. old_string must match exactly (including whitespace) and appear exactly once. Keep edits small and targeted — one focused change per call. The result reports the change as +added -removed lines. The same workspace-path and sensitive-file restrictions as write_file apply, and Ask First requires review unless the user granted edits to this file for this chat.",
             json!({
                 "type": "object",
                 "properties": {
@@ -112,14 +215,13 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             "bash",
-            "Execute a shell command via `sh -c` with the workspace root as the current directory. When OS-level isolation is active (Linux kernel 5.13+, sandbox.os_isolation in config.json, default auto), the kernel enforces the boundary: writes outside the workspace and its scratch roots (/tmp, $TMPDIR, /dev/shm, CARGO_HOME, CARGO_TARGET_DIR) are denied, shell network access is controlled by /network (on by default); when off, network and Unix socket connections are denied, and ptrace/kernel-module/namespace operations are denied in either mode. Where the kernel lacks that support, the command runs with full user privileges and the tool output states this explicitly — reads outside the workspace are always possible by design (system files, secret files). The refusal of sensitive-file names in commands is a best-effort scan. The environment is reduced to a small allowlist (API keys and credentials are not passed through). A hard timeout is enforced (default 5 minutes, configurable via bash_timeout in config.json): on timeout the command's process group is killed and a structured timeout error is returned. Requires an agent target, sandbox.allow_shell and either 'ask-before-shell' with user confirmation or 'full-auto' (the default with legacy auto_approve/allow_shell both true; /approve manual adds a prompt). Use for building, testing, git, etc. Returns stdout/stderr.",
+            "Run the exact command once via sh -c in the workspace with a filtered environment and a hard timeout. Protected commands start offline and can modify project files. For outbound network access explicitly request network=true with a short reason. This always requires one-call approval, including for child processes. Do not retry a failed command automatically.",
             json!({
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute, e.g. 'cargo test' or 'ls -la'"
-                    }
+                    "command": {"type": "string", "description": "Shell command to execute"},
+                    "network": {"type": "boolean", "description": "Request network access for this invocation only (default false)"},
+                    "reason": {"type": "string", "description": "Required only with network=true. Explain the need in 1–240 UTF-8 bytes."}
                 },
                 "required": ["command"]
             }),
@@ -151,9 +253,6 @@ mod tests {
         }
     }
 
-    /// The model's tool schema must accurately describe what the program
-    /// enforces: timeouts are real, workspace claims are scoped to the file
-    /// tools, and shell is explicitly documented as not sandboxed.
     #[test]
     fn tool_descriptions_match_enforced_behavior() {
         let tools = all_tools();
@@ -166,37 +265,10 @@ mod tests {
 
         let bash = find("bash");
         let desc = bash.description.to_ascii_lowercase();
-        assert!(desc.contains("timeout"), "bash must document its timeout");
-        assert!(
-            desc.contains("killed"),
-            "bash must document that the command is killed on timeout"
-        );
-        assert!(
-            desc.contains("allowlist"),
-            "bash must document the environment filtering"
-        );
-        assert!(
-            desc.contains("full-auto"),
-            "bash must document its permission requirement"
-        );
-        // Isolation claims must be conditional and honest: enforced where
-        // supported, explicitly unrestricted (with a warning) elsewhere.
-        assert!(
-            desc.contains("os-level isolation"),
-            "bash must document the kernel isolation layer"
-        );
-        assert!(
-            desc.contains("kernel 5.13"),
-            "bash must state the isolation requirement"
-        );
-        assert!(
-            desc.contains("full user privileges") && desc.contains("states this explicitly"),
-            "bash must describe the honest fallback when isolation is unavailable"
-        );
-        assert!(
-            desc.contains("best-effort"),
-            "bash must label the name scan as best-effort"
-        );
+        assert!(desc.contains("timeout") && desc.contains("offline"));
+        assert!(desc.contains("one-call approval") && desc.contains("child processes"));
+        assert_eq!(bash.parameters["properties"]["network"]["type"], "boolean");
+        assert_eq!(bash.parameters["properties"]["reason"]["type"], "string");
 
         for name in ["read_file", "write_file", "edit_file"] {
             let desc = find(name).description.to_ascii_lowercase();
