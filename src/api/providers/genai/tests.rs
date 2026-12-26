@@ -199,6 +199,12 @@ async fn model_picker_uses_configured_path_credentials_and_response_shape() {
             ["a", "Z"],
         ),
         (
+            OpenAIResponses,
+            "authorization: bearer fake",
+            json!({"data":[{"id":"Z"},{"id":"a"}]}),
+            ["a", "Z"],
+        ),
+        (
             OpenAICompatible,
             "authorization: bearer fake",
             json!([{"id":"Z"},{"id":"a"}]),

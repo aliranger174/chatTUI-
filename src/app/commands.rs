@@ -930,6 +930,7 @@ mod tests {
             .custom_providers
             .push(crate::config::CustomProvider {
                 protocol: Default::default(),
+                api_type: Default::default(),
                 id: "acme".into(),
                 name: Some("Acme".into()),
                 base_url: "https://api.acme.example/v1".into(),

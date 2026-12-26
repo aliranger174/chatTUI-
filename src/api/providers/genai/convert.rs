@@ -140,6 +140,20 @@ fn replay_signature(
     if kind == AdapterKind::Gemini && !is_array {
         return Ok(Some(vec![signature.to_owned()]));
     }
+    if kind == AdapterKind::OpenAIResp {
+        let signatures = if is_array {
+            serde_json::from_str::<Vec<String>>(signature)
+                .map_err(|_| Failure::Fatal("invalid OpenAI Responses reasoning history".into()))?
+        } else {
+            vec![signature.to_owned()]
+        };
+        if signatures.is_empty() || signatures.iter().any(|value| value.is_empty()) {
+            return Err(Failure::Fatal(
+                "invalid OpenAI Responses reasoning history".into(),
+            ));
+        }
+        return Ok(Some(signatures));
+    }
     if kind == AdapterKind::Anthropic && is_array {
         let blocks: Vec<Value> = serde_json::from_str(signature)
             .map_err(|_| Failure::Fatal("invalid signed thinking history".into()))?;
@@ -252,6 +266,14 @@ pub(super) fn calls(kind: AdapterKind, end: &StreamEnd) -> Result<Vec<ToolCall>,
                         Some([signature]) => Some(signature.clone()),
                         None | Some([]) => None,
                         _ => return Err(Failure::Fatal("ambiguous Gemini tool signatures".into())),
+                    };
+                } else if kind == AdapterKind::OpenAIResp {
+                    call.signature = match tc.thought_signatures.as_deref() {
+                        Some(signatures) if !signatures.is_empty() => Some(
+                            Value::Array(signatures.iter().cloned().map(Value::String).collect())
+                                .to_string(),
+                        ),
+                        Some(_) | None => None,
                     };
                 }
                 calls.push(call);
@@ -474,5 +496,39 @@ mod tests {
             assert_eq!(result.call_id, call.call_id);
             assert_eq!(result.fn_name.as_deref(), Some("read_file"));
         }
+    }
+
+    #[test]
+    fn openai_responses_replays_encrypted_reasoning_with_tool_calls() {
+        let mut signed_call = call("call_1", json!({"path":"a"}))
+            .into_tool_call()
+            .unwrap();
+        signed_call.thought_signatures = Some(vec!["enc_1".into(), "enc_2".into()]);
+        let end = StreamEnd {
+            captured_content: Some(MessageContent::from_parts(vec![
+                ContentPart::ThoughtSignature("enc_1".into()),
+                ContentPart::ThoughtSignature("enc_2".into()),
+                ContentPart::ToolCall(signed_call),
+            ])),
+            ..Default::default()
+        };
+        let calls = calls(OpenAIResp, &end).unwrap();
+        assert_eq!(calls[0].signature.as_deref(), Some(r#"["enc_1","enc_2"]"#));
+
+        let req = CompletionRequest::new(
+            vec![
+                Message::new(Role::Assistant, "").with_tool_calls(calls),
+                Message::tool_result("call_1", "file contents"),
+            ],
+            "gpt-fixture".into(),
+            None,
+        );
+        let (chat, _) = request(OpenAIResp, &req, true).unwrap();
+        assert_eq!(
+            chat.messages[0].content.tool_calls()[0]
+                .thought_signatures
+                .as_deref(),
+            Some(["enc_1".into(), "enc_2".into()].as_slice())
+        );
     }
 }

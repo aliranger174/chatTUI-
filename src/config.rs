@@ -53,7 +53,7 @@ pub fn builtin_providers() -> Vec<Provider> {
         Provider::builtin(
             "openai",
             "OpenAI",
-            ProviderKind::OpenAICompatible,
+            ProviderKind::OpenAIResponses,
             "https://api.openai.com/v1",
             "OPENAI_API_KEY",
         ),
@@ -83,6 +83,14 @@ pub enum CustomProtocol {
     Ollama,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomOpenAIType {
+    Responses,
+    #[default]
+    Completions,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CustomProvider {
     /// Unique id used with `/provider <id>` and the `provider` field. Ids
@@ -93,6 +101,9 @@ pub struct CustomProvider {
     pub name: Option<String>,
     #[serde(default)]
     pub protocol: CustomProtocol,
+    /// Responses or Chat Completions for OpenAI-compatible endpoints. Ignored for Ollama.
+    #[serde(default, rename = "type")]
+    pub api_type: CustomOpenAIType,
     pub base_url: String,
     /// API key; `{ID}_API_KEY` in the environment is the fallback.
     #[serde(default)]
@@ -369,7 +380,10 @@ impl Config {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| id.clone()),
                 kind: match custom.protocol {
-                    CustomProtocol::OpenAICompatible => ProviderKind::OpenAICompatible,
+                    CustomProtocol::OpenAICompatible => match custom.api_type {
+                        CustomOpenAIType::Responses => ProviderKind::OpenAIResponses,
+                        CustomOpenAIType::Completions => ProviderKind::OpenAICompatible,
+                    },
                     CustomProtocol::Ollama => ProviderKind::Ollama,
                 },
                 base_url: custom.base_url.trim().to_string(),
@@ -416,7 +430,7 @@ impl Config {
     fn active_kind(&self) -> ProviderKind {
         self.find_provider(&self.provider)
             .map(|p| p.kind)
-            .unwrap_or(ProviderKind::OpenAICompatible)
+            .unwrap_or(ProviderKind::OpenAIResponses)
     }
 
     pub fn requires_api_key(&self) -> bool {
@@ -855,7 +869,7 @@ mod tests {
         let providers = config.providers();
         let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["openai", "anthropic", "gemini"]);
-        assert_eq!(providers[0].kind, ProviderKind::OpenAICompatible);
+        assert_eq!(providers[0].kind, ProviderKind::OpenAIResponses);
         assert_eq!(providers[0].base_url, "https://api.openai.com/v1");
         assert_eq!(providers[1].kind, ProviderKind::Anthropic);
         assert_eq!(providers[1].base_url, "https://api.anthropic.com/v1");
@@ -978,6 +992,42 @@ mod tests {
         let openai = shadowing.find_provider("openai").unwrap();
         assert!(!openai.is_custom);
         assert_eq!(openai.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn custom_type_selects_responses_or_completions_and_leaves_ollama_alone() {
+        let config: Config = serde_json::from_str(
+            r#"{
+                "custom_providers": [
+                    {"id":"default","base_url":"https://default.example/v1"},
+                    {"id":"responses","base_url":"https://responses.example/v1","type":"responses"},
+                    {"id":"completions","base_url":"https://completions.example/v1","type":"completions"},
+                    {"id":"ollama","base_url":"http://localhost:11434","protocol":"ollama","type":"responses"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.find_provider("default").unwrap().kind,
+            ProviderKind::OpenAICompatible
+        );
+        assert_eq!(
+            config.find_provider("responses").unwrap().kind,
+            ProviderKind::OpenAIResponses
+        );
+        assert_eq!(
+            config.find_provider("completions").unwrap().kind,
+            ProviderKind::OpenAICompatible
+        );
+        assert_eq!(
+            config.find_provider("ollama").unwrap().kind,
+            ProviderKind::Ollama
+        );
+        assert!(serde_json::from_str::<CustomProvider>(
+            r#"{"id":"invalid","base_url":"https://invalid.example/v1","type":"other"}"#
+        )
+        .is_err());
     }
 
     #[test]

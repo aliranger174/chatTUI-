@@ -3,9 +3,186 @@ use crate::api::types::Failure;
 use std::time::Duration;
 
 #[tokio::test]
+async fn openai_responses_uses_its_endpoint_and_streams_text_with_usage() {
+    let reply = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+        json!({"type":"response.reasoning_summary_text.delta", "delta":"thinking"}),
+        json!({"type":"response.output_text.delta", "delta":"done"}),
+        json!({"type":"response.completed", "response":{
+            "id":"resp_1", "status":"completed", "model":"fixture", "output":[],
+            "usage":{"input_tokens":17, "output_tokens":4, "total_tokens":21}
+        }})
+    );
+    let (client, mut posts) = fixture(
+        ProviderKind::OpenAIResponses,
+        "/proxy/v1?tenant=one",
+        vec![reply],
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let turn = client.stream_request(request("fixture"), tx).await.unwrap();
+    assert!(turn.calls.is_empty());
+    assert_eq!(turn.usage.unwrap().prompt_tokens, 17);
+    assert_eq!(turn.usage.unwrap().completion_tokens, 4);
+    assert_eq!(
+        rx.recv().await,
+        Some(StreamEvent::Reasoning("thinking".into()))
+    );
+    assert_eq!(rx.recv().await, Some(StreamEvent::Delta("done".into())));
+    assert!(rx.try_recv().is_err());
+
+    let (headers, body) = posts.recv().await.unwrap();
+    assert!(headers.starts_with("POST /proxy/v1/responses?tenant=one HTTP/1.1"));
+    assert_eq!(body["store"], false);
+    assert_eq!(body["model"], "fixture");
+    assert!(body["stream"].as_bool().unwrap());
+    assert!(body["input"].as_array().is_some());
+    assert!(body["max_output_tokens"].as_u64().is_some());
+    assert_eq!(body["reasoning"]["summary"], "detailed");
+    assert!(body.get("messages").is_none());
+}
+
+#[tokio::test]
+async fn builtin_openai_provider_routes_through_responses() {
+    use crate::config::Config;
+
+    let reply = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta", "delta":"done"}),
+        json!({"type":"response.completed", "response":{
+            "id":"resp_1", "status":"completed", "model":"fixture", "output":[]
+        }})
+    );
+    let (base, mut posts) = serve_replies(ProviderKind::OpenAIResponses, "/v1", vec![reply]).await;
+    let config = Config {
+        model: "fixture".into(),
+        api_key: Some("fake".into()),
+        base_url: base,
+        ..Config::default()
+    };
+
+    let client = config.api_client();
+    run(&client, request("fixture")).await.unwrap();
+    let (headers, _) = posts.recv().await.unwrap();
+    assert!(headers.starts_with("POST /v1/responses HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn openai_responses_reports_output_limit_for_incomplete_generation() {
+    let reply = format!(
+        "data: {}\n\n",
+        json!({"type":"response.incomplete", "response":{
+            "id":"resp_1", "status":"incomplete", "model":"fixture",
+            "incomplete_details":{"reason":"max_output_tokens"}, "output":[]
+        }})
+    );
+    let (client, _posts) = fixture(ProviderKind::OpenAIResponses, "/v1", vec![reply]).await;
+
+    let error = run(&client, request("fixture")).await.unwrap_err();
+    assert!(error.to_string().contains("output token limit reached"));
+}
+
+#[tokio::test]
+async fn openai_responses_recovers_identified_calls_from_an_interrupted_stream() {
+    use crate::api::error::TruncatedTools;
+    let reply = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.added", "output_index":0, "item":{
+            "id":"fc_1", "type":"function_call", "call_id":"call_1",
+            "name":"read_file", "arguments":""
+        }}),
+        json!({"type":"response.function_call_arguments.delta", "output_index":0, "delta":"{"})
+    );
+    let (client, _posts) = fixture(ProviderKind::OpenAIResponses, "/v1", vec![reply]).await;
+
+    let error = run(&client, request("fixture")).await.unwrap_err();
+    assert!(error.is::<TruncatedTools>(), "{error}");
+}
+
+#[tokio::test]
+async fn openai_responses_rejects_incomplete_tool_arguments_from_terminal_output() {
+    use crate::api::error::TruncatedTools;
+    let reply = format!(
+        "data: {}\n\n",
+        json!({"type":"response.incomplete", "response":{
+            "id":"resp_1", "status":"incomplete", "model":"fixture",
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"function_call", "call_id":"call_1",
+                "name":"read_file", "arguments":"{"}]
+        }})
+    );
+    let (client, _posts) = fixture(ProviderKind::OpenAIResponses, "/v1", vec![reply]).await;
+
+    let error = run(&client, request("fixture")).await.unwrap_err();
+    assert!(error.is::<TruncatedTools>(), "{error}");
+}
+
+#[tokio::test]
+async fn openai_responses_tool_calls_replay_as_function_call_items() {
+    let args = r#"{"path":"a"}"#;
+    let reasoning = json!({
+        "id":"rs_1", "type":"reasoning", "encrypted_content":"enc_1", "summary":[]
+    });
+    let call = json!({
+        "id":"fc_1", "type":"function_call", "call_id":"call_1",
+        "name":"read_file", "arguments":args
+    });
+    let first = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.done", "output_index":0, "item":reasoning}),
+        json!({"type":"response.output_item.added", "output_index":1, "item":{
+            "id":"fc_1", "type":"function_call", "call_id":"call_1",
+            "name":"read_file", "arguments":""
+        }}),
+        json!({"type":"response.function_call_arguments.delta", "output_index":1, "delta":args}),
+        json!({"type":"response.output_item.done", "output_index":1, "item":call}),
+        json!({"type":"response.completed", "response":{
+            "id":"resp_1", "status":"completed", "model":"fixture", "output":[reasoning, call]
+        }})
+    );
+    let second = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta", "delta":"done"}),
+        json!({"type":"response.completed", "response":{
+            "id":"resp_2", "status":"completed", "model":"fixture", "output":[]
+        }})
+    );
+    let (client, mut posts) =
+        fixture(ProviderKind::OpenAIResponses, "/v1", vec![first, second]).await;
+
+    let first_turn = run(&client, request("fixture")).await.unwrap();
+    assert_eq!(first_turn.calls.len(), 1);
+    assert_eq!(first_turn.calls[0].id, "call_1");
+    assert_eq!(first_turn.calls[0].name, "read_file");
+    assert_eq!(first_turn.calls[0].arguments, args);
+    assert_eq!(first_turn.calls[0].signature.as_deref(), Some("[\"enc_1\"]"));
+
+    let mut follow_up = request("fixture");
+    follow_up.messages = vec![
+        Message::new(Role::User, "read two files"),
+        Message::new(Role::Assistant, "").with_tool_calls(first_turn.calls),
+        Message::tool_result("call_1", "file contents"),
+    ];
+    assert!(run(&client, follow_up).await.unwrap().calls.is_empty());
+
+    let (_, first_body) = posts.recv().await.unwrap();
+    let (_, follow_up_body) = posts.recv().await.unwrap();
+    assert!(first_body["input"].as_array().is_some());
+    let input = follow_up_body["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| item["type"] == "function_call"));
+    assert!(input.iter().any(|item| {
+        item["type"] == "reasoning" && item["encrypted_content"] == "enc_1"
+    }));
+    assert!(input
+        .iter()
+        .any(|item| item["type"] == "function_call_output"));
+}
+
+#[tokio::test]
 async fn large_write_reaches_disk_intact_and_the_agent_receives_the_result() {
     use crate::app::App;
-    use crate::config::Config;
+    use crate::config::{Config, CustomProvider};
 
     let content = format!("{}\n\"quoted\"\\end\n", "界".repeat(700_000));
     let arguments = json!({"path":"large.txt", "content":content}).to_string();
@@ -23,9 +200,19 @@ async fn large_write_reaches_disk_intact_and_the_agent_receives_the_result() {
     .await;
     let mut app = App::new(
         Config {
+            provider: "fixture".into(),
             model: "fixture".into(),
             api_key: Some("fake".into()),
             base_url: base,
+            custom_providers: vec![CustomProvider {
+                id: "fixture".into(),
+                name: None,
+                protocol: Default::default(),
+                api_type: Default::default(),
+                base_url: String::new(),
+                api_key: None,
+                model: None,
+            }],
             ..Config::default()
         },
         SessionManager::for_tests(),
@@ -302,7 +489,7 @@ async fn gateway_keepalives_do_not_break_an_answer_or_hide_malformed_data() {
 #[tokio::test]
 async fn gateway_truncated_tool_after_text_sends_only_an_error_then_continues() {
     use crate::app::App;
-    use crate::config::Config;
+    use crate::config::{Config, CustomProvider};
 
     let chunk = json!({"choices":[{"delta":{"content":"Checking.","tool_calls":[
         {"id":"c1","index":0,"function":{"name":"read_file","arguments":r#"{"path":"unfinished"#}}
@@ -325,10 +512,19 @@ async fn gateway_truncated_tool_after_text_sends_only_an_error_then_continues() 
         )
         .await;
         let config = Config {
-            provider: "openai".into(),
+            provider: "fixture".into(),
             model: "fixture".into(),
             api_key: Some("fake".into()),
             base_url: base,
+            custom_providers: vec![CustomProvider {
+                id: "fixture".into(),
+                name: None,
+                protocol: Default::default(),
+                api_type: Default::default(),
+                base_url: String::new(),
+                api_key: None,
+                model: None,
+            }],
             ..Config::default()
         };
         let mut app = App::new(config, SessionManager::for_tests());

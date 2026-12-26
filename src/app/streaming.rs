@@ -1470,7 +1470,7 @@ mod tests {
         // guard, and nothing stops a healthy run after a fixed count (the
         // old ceiling was 50).
         let mut config: Config = serde_json::from_str(
-            r#"{"provider":"openai","model":"test","base_url":"http://127.0.0.1:9/v1"}"#,
+            r#"{"provider":"gateway","model":"test","base_url":"http://127.0.0.1:9/v1","custom_providers":[{"id":"gateway","base_url":"http://127.0.0.1:9/v1","type":"completions"}]}"#,
         )
         .unwrap();
         config.api_key = Some("test-key".into()); // runtime-only field
@@ -1852,7 +1852,7 @@ mod tests {
     /// health guards round after round without real network traffic.
     fn guarded_agent_app(name: &str) -> App {
         let mut config: Config = serde_json::from_str(
-            r#"{"provider":"openai","model":"test","base_url":"http://127.0.0.1:9/v1"}"#,
+            r#"{"provider":"gateway","model":"test","base_url":"http://127.0.0.1:9/v1","custom_providers":[{"id":"gateway","base_url":"http://127.0.0.1:9/v1","type":"completions"}]}"#,
         )
         .unwrap();
         config.api_key = Some("test-key".into()); // runtime-only field

@@ -108,6 +108,7 @@ fn http_failure(status: u16, body: &str, headers: &reqwest::header::HeaderMap) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     OpenAICompatible,
+    OpenAIResponses,
     Anthropic,
     Gemini,
     Ollama,
@@ -211,7 +212,7 @@ pub(crate) fn validate_effort(
             extended || (pro && effort == Off)
         }
         ProviderKind::Ollama => extended,
-        ProviderKind::OpenAICompatible => false,
+        ProviderKind::OpenAICompatible | ProviderKind::OpenAIResponses => false,
     };
     if unsupported {
         return Err(Failure::Fatal(format!(

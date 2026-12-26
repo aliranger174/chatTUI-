@@ -128,6 +128,7 @@ mod tests {
         let mut app = test_app();
         app.config.custom_providers.push(CustomProvider {
             protocol: Default::default(),
+            api_type: Default::default(),
             id: "acme".into(),
             name: Some("Acme".into()),
             base_url: "https://api.acme.example/v1".into(),
@@ -152,6 +153,7 @@ mod tests {
         let mut app = test_app();
         app.config.custom_providers.push(CustomProvider {
             protocol: Default::default(),
+            api_type: Default::default(),
             id: "private-gateway".into(),
             name: Some("Private gateway".into()),
             base_url: "https://api.example.test/proxy/v1?token=secret".into(),

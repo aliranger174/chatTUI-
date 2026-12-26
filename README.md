@@ -161,18 +161,35 @@ with `/model`, or put a `model` in your configuration.
 
 ### Custom Providers (`custom_providers`)
 
-Choose the protocol that matches the endpoint. OpenAI-compatible gateways
-use `/chat/completions` and `/models`. Native Ollama uses `/api/chat` and
-`/api/tags`. Set the Ollama server root as its base URL.
+Choose the protocol that matches the endpoint. The built-in OpenAI provider
+uses the Responses API. OpenAI-compatible custom gateways use Chat Completions
+by default and can set `type` to `responses`. Native Ollama uses `/api/chat`
+and `/api/tags`. Set the Ollama server root as its base URL.
 
 | Field | Description |
 | --- | --- |
 | `id` | Unique id used with `/provider <id>` and the `provider` field (lowercase recommended) |
 | `name` | Optional display name (defaults to the id) |
 | `protocol` | Defaults to `openai-compatible`. Set `ollama` for the native Ollama API |
+| `type` | For OpenAI-compatible custom providers, `completions` (default) or `responses`. Native Ollama keeps its existing API |
 | `base_url` | Endpoint prefix, such as `https://api.groq.com/openai/v1` or `http://127.0.0.1:11434` |
 | `api_key` | Required for OpenAI-compatible endpoints. Optional for native Ollama. A nonempty `{ID}_API_KEY` environment variable takes precedence |
 | `model` | Optional model ID. Leave it out to choose with `/model` |
+
+For a custom endpoint that supports Responses, set `type` on that provider:
+
+```json
+{
+  "custom_providers": [
+    {
+      "id": "responses-gateway",
+      "base_url": "https://api.example.test/v1",
+      "api_key": "your-api-key",
+      "type": "responses"
+    }
+  ]
+}
+```
 
 **Example — one custom provider:**
 ```json
@@ -233,12 +250,12 @@ All providers use `genai`. chatTUI ignores the old `genai_providers` setting,
 so you can remove it from `config.json`. Existing Ollama entries using `/v1`
 stay OpenAI-compatible until you change the protocol and base URL.
 
-Custom OpenAI-compatible gateways can close a text reply cleanly after
-`finish_reason: "stop"`, even if they omit `[DONE]`. Direct OpenAI replies
-and all OpenAI-compatible tool calls still require `[DONE]`. For tools,
-gateways must stream `delta.tool_calls`. chatTUI rejects complete
-`message.tool_calls` snapshots. Only OpenAI-compatible endpoints support a
-query string in the base URL for chat and summaries.
+OpenAI Responses streams finish with `response.completed`. Chat Completions
+gateways can close a text reply cleanly after `finish_reason: "stop"`, even if
+they omit `[DONE]`. Chat Completions tool calls require `[DONE]` and must stream
+`delta.tool_calls`. chatTUI rejects complete `message.tool_calls` snapshots.
+Both OpenAI request types support a query string in the base URL for chat and
+summaries.
 
 chatTUI expects one streamed answer at a time. It preserves repeated Gemini
 text fragments and requires complete function calls. Anthropic content blocks

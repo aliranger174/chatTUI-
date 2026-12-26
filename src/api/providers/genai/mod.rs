@@ -72,7 +72,7 @@ impl GenaiBackend {
                 .header("anthropic-version", "2023-06-01"),
             Gemini => get.header("x-goog-api-key", &self.key),
             Ollama if self.key.is_empty() => get,
-            OpenAICompatible | Ollama => get.bearer_auth(&self.key),
+            OpenAICompatible | OpenAIResponses | Ollama => get.bearer_auth(&self.key),
         };
         let response = timeout(self.timeouts.idle, get.send())
             .await
@@ -86,8 +86,8 @@ impl GenaiBackend {
         let bytes = bounded_body(response, self.timeouts.idle).await?;
         let body: Value = serde_json::from_slice(&bytes)?;
         let (entries, field) = match self.kind {
-            OpenAICompatible if body.is_array() => (&body, "id"),
-            OpenAICompatible | Anthropic => (&body["data"], "id"),
+            OpenAICompatible | OpenAIResponses if body.is_array() => (&body, "id"),
+            OpenAICompatible | OpenAIResponses | Anthropic => (&body["data"], "id"),
             Gemini | Ollama => (&body["models"], "name"),
         };
         let mut names: Vec<_> = entries
@@ -109,6 +109,7 @@ impl GenaiBackend {
     fn target(&self, model: &str) -> Result<ServiceTarget> {
         let kind = match self.kind {
             ProviderKind::OpenAICompatible => AdapterKind::OpenAI,
+            ProviderKind::OpenAIResponses => AdapterKind::OpenAIResp,
             ProviderKind::Anthropic => AdapterKind::Anthropic,
             ProviderKind::Gemini => AdapterKind::Gemini,
             ProviderKind::Ollama => AdapterKind::Ollama,
@@ -123,14 +124,19 @@ impl GenaiBackend {
             "an API key is required"
         );
         let base = endpoint_url(&self.base, "")?;
+        let openai_path = match kind {
+            AdapterKind::OpenAI => "chat/completions",
+            AdapterKind::OpenAIResp => "responses",
+            _ => "",
+        };
         // Relative URL joining in this SDK drops a gateway query string.
         let auth = if base.query().is_some() {
             ensure!(
-                kind == AdapterKind::OpenAI,
+                matches!(kind, AdapterKind::OpenAI | AdapterKind::OpenAIResp),
                 "this SDK adapter cannot preserve a base URL query"
             );
             AuthData::RequestOverride {
-                url: endpoint_url(&self.base, "chat/completions")?.into(),
+                url: endpoint_url(&self.base, openai_path)?.into(),
                 headers: ("Authorization", format!("Bearer {}", self.key)).into(),
             }
         } else if self.key.is_empty() {
@@ -221,6 +227,9 @@ impl GenaiBackend {
                         let failure = after_output(classify(&error), visible_bytes);
                         return Err(match error {
                             Error::WebStream { .. } => checks.interrupted(failure),
+                            Error::StreamParse { .. } if kind == AdapterKind::OpenAIResp => {
+                                checks.interrupted(failure)
+                            }
                             Error::StreamParse { serde_error, .. } if serde_error.is_eof() => {
                                 checks.interrupted(failure)
                             }
@@ -234,13 +243,21 @@ impl GenaiBackend {
             let (text, reasoning) = match event {
                 Start | Heartbeat | ThoughtSignatureChunk(_) => continue,
                 End(end) => {
-                    if kind == AdapterKind::OpenAI && !tool_sizes.is_empty() {
+                    if matches!(kind, AdapterKind::OpenAI | AdapterKind::OpenAIResp) {
                         let checks = checks.lock().expect("provider frame checks");
+                        let has_calls = match kind {
+                            AdapterKind::OpenAI => !tool_sizes.is_empty(),
+                            AdapterKind::OpenAIResp => !checks.openai_calls.is_empty(),
+                            _ => false,
+                        };
                         // genai leaves unparseable OpenAI arguments as a string.
-                        if checks.finish_reason.as_deref() == Some("length")
-                            || end.captured_tool_calls().is_some_and(|calls| {
+                        if has_calls
+                            && (matches!(
+                                checks.finish_reason.as_deref(),
+                                Some("length" | "max_output_tokens")
+                            ) || end.captured_tool_calls().is_some_and(|calls| {
                                 calls.iter().any(|call| call.fn_arguments.is_string())
-                            })
+                            }))
                         {
                             return Err(checks
                                 .interrupted(Failure::Fatal("incomplete tool response".into())));
@@ -340,13 +357,17 @@ fn finish(kind: AdapterKind, end: StreamEnd, answered: bool) -> Result<Completed
         .as_ref()
         .map(|r| r.raw())
         .unwrap_or("missing finish reason");
-    if matches!(reason, "length" | "max_tokens" | "MAX_TOKENS") {
+    if matches!(
+        reason,
+        "length" | "max_tokens" | "MAX_TOKENS" | "max_output_tokens"
+    ) {
         return Err(Failure::OutputLimit);
     }
     let calls = convert::calls(kind, &end)?;
     let complete = match (kind, calls.is_empty()) {
         (AdapterKind::OpenAI, true) | (AdapterKind::Ollama, _) => reason == "stop",
         (AdapterKind::OpenAI, false) => reason == "tool_calls",
+        (AdapterKind::OpenAIResp, _) => reason == "completed",
         (AdapterKind::Anthropic, true) => matches!(reason, "end_turn" | "stop_sequence"),
         (AdapterKind::Anthropic, false) => reason == "tool_use",
         (AdapterKind::Gemini, _) => reason == "STOP",
@@ -422,7 +443,7 @@ impl FrameChecks {
         if !self.openai_calls.is_empty()
             && matches!(
                 self.finish_reason.as_deref(),
-                None | Some("tool_calls" | "length" | "stop")
+                None | Some("tool_calls" | "length" | "stop" | "max_output_tokens")
             )
         {
             return Failure::TruncatedTools(self.openai_calls.values().cloned().collect());
@@ -458,6 +479,7 @@ impl FrameChecks {
         }
         match kind {
             AdapterKind::OpenAI => self.inspect_openai(&value)?,
+            AdapterKind::OpenAIResp => self.inspect_openai_responses(&value)?,
             AdapterKind::Anthropic => self.inspect_anthropic(event, &value)?,
             AdapterKind::Gemini => self.inspect_gemini(&value)?,
             AdapterKind::Ollama => self.inspect_ollama(&value)?,
@@ -468,6 +490,13 @@ impl FrameChecks {
             AdapterKind::OpenAI => value["choices"][0]["finish_reason"]
                 .as_str()
                 .filter(|s| !s.is_empty()),
+            AdapterKind::OpenAIResp => match value["type"].as_str() {
+                Some("response.completed") => Some("completed"),
+                Some("response.incomplete") => value["response"]["incomplete_details"]["reason"]
+                    .as_str()
+                    .or(Some("incomplete")),
+                _ => None,
+            },
             AdapterKind::Anthropic => value["delta"]["stop_reason"].as_str(),
             _ => None,
         };
@@ -742,6 +771,129 @@ impl FrameChecks {
                 "invalid or ambiguous tool call delta".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn inspect_openai_responses(&mut self, value: &Value) -> Result<(), Failure> {
+        let invalid = || Failure::Fatal("invalid OpenAI Responses stream frame".into());
+        if self.finish_reason.is_some() {
+            return Err(Failure::Fatal(
+                "received output after the finish reason".into(),
+            ));
+        }
+        let event = value["type"].as_str().ok_or_else(invalid)?;
+        match event {
+            "response.output_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta" => {
+                if !value["delta"].is_string() {
+                    return Err(invalid());
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let index = value["output_index"]
+                    .as_u64()
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(invalid)?;
+                if !value["delta"].is_string() || !self.openai_calls.contains_key(&index) {
+                    return Err(invalid());
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let index = value["output_index"]
+                    .as_u64()
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(invalid)?;
+                let item = value
+                    .get("item")
+                    .filter(|item| item.is_object())
+                    .ok_or_else(invalid)?;
+                self.record_response_tool_call(index, item)?;
+            }
+            "response.completed" | "response.incomplete" => {
+                let response = value
+                    .get("response")
+                    .filter(|response| response.is_object())
+                    .ok_or_else(invalid)?;
+                let expected_status = if event == "response.completed" {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+                if response["status"] != expected_status {
+                    return Err(invalid());
+                }
+                if let Some(output) = response.get("output") {
+                    let output = output.as_array().ok_or_else(invalid)?;
+                    for (index, item) in output.iter().enumerate() {
+                        let index = u32::try_from(index).map_err(|_| invalid())?;
+                        self.record_response_tool_call(index, item)?;
+                    }
+                }
+            }
+            "response.failed" => {
+                return Err(Failure::Fatal("OpenAI Responses request failed".into()));
+            }
+            "error" => return Err(classify_failure(0, &value.to_string())),
+            "response.created" if !value["response"].is_object() => return Err(invalid()),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn record_response_tool_call(&mut self, index: u32, item: &Value) -> Result<(), Failure> {
+        if !item.is_object() {
+            return Err(Failure::Fatal(
+                "invalid OpenAI Responses output item".into(),
+            ));
+        }
+        let item_type = item["type"].as_str().unwrap_or_default();
+        if item_type == "custom_tool_call" {
+            return Err(Failure::Fatal(
+                "custom tools are not supported by this client".into(),
+            ));
+        }
+        if item_type != "function_call" {
+            return Ok(());
+        }
+        let id = item["call_id"]
+            .as_str()
+            .ok_or_else(|| Failure::Fatal("invalid OpenAI Responses function call".into()))?;
+        let name = item["name"]
+            .as_str()
+            .ok_or_else(|| Failure::Fatal("invalid OpenAI Responses function call".into()))?;
+        if id.trim().is_empty()
+            || name.trim().is_empty()
+            || id.len() > 256
+            || name.len() > 256
+            || item
+                .get("arguments")
+                .is_some_and(|arguments| !arguments.is_string())
+        {
+            return Err(Failure::Fatal(
+                "invalid OpenAI Responses function call".into(),
+            ));
+        }
+        if let Some((known_id, known_name)) = self.openai_calls.get(&index) {
+            if known_id != id || known_name != name {
+                return Err(Failure::Fatal(
+                    "invalid or ambiguous OpenAI Responses function call".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if self
+            .openai_calls
+            .values()
+            .any(|(known_id, _)| known_id == id)
+            || self.openai_calls.len() >= MAX_TOOL_CALLS_PER_TURN
+        {
+            return Err(Failure::Fatal(
+                "invalid or ambiguous OpenAI Responses function call".into(),
+            ));
+        }
+        self.openai_calls
+            .insert(index, (id.to_owned(), name.to_owned()));
         Ok(())
     }
 
