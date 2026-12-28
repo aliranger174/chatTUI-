@@ -65,6 +65,14 @@ impl App {
         self.cursor = prev;
     }
 
+    /// Delete back to the previous word boundary.
+    pub fn backspace_word(&mut self) {
+        self.clamp_cursor();
+        let end = self.cursor;
+        self.move_word_left();
+        self.composer.replace_range(self.cursor..end, "");
+    }
+
     /// Move the cursor one letter to the left.
     pub fn move_cursor_left(&mut self) {
         self.clamp_cursor();
@@ -276,5 +284,35 @@ mod tests {
         assert_eq!(app.cursor, 6);
         app.paste("pasted\n");
         assert_eq!(app.composer, "hello pasted\nworld");
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_previous_word() {
+        let mut app = test_app();
+        app.set_composer_text("hello brave new world".into());
+        assert_eq!(app.cursor, 21);
+        app.backspace_word();
+        assert_eq!(app.composer, "hello brave new ");
+        assert_eq!(app.cursor, 16);
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_partial_word_at_cursor() {
+        let mut app = test_app();
+        app.set_composer_text("hello world".into());
+        app.cursor = 8; // after "wo"
+        app.backspace_word();
+        assert_eq!(app.composer, "hello rld");
+        assert_eq!(app.cursor, 6);
+    }
+
+    #[test]
+    fn ctrl_backspace_at_start_is_a_noop() {
+        let mut app = test_app();
+        app.set_composer_text("hello".into());
+        app.cursor = 0;
+        app.backspace_word();
+        assert_eq!(app.composer, "hello");
+        assert_eq!(app.cursor, 0);
     }
 }

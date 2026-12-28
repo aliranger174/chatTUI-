@@ -239,10 +239,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.escape();
             return true;
         }
-        KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_history();
-            return true;
-        }
         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.toggle_code();
             return true;
@@ -376,6 +372,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Enter => app.submit(),
         KeyCode::Tab => app.accept_slash(),
+        // Legacy terminals send Ctrl+Backspace as Ctrl+H.
+        KeyCode::Backspace | KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.backspace_word();
+            app.on_composer_changed();
+        }
         KeyCode::Backspace => {
             app.backspace();
             app.on_composer_changed();
@@ -510,6 +511,20 @@ mod tests {
 
     fn key(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
         KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)
+    }
+
+    #[test]
+    fn ctrl_backspace_and_legacy_bs_delete_words_without_opening_history() {
+        for code in [KeyCode::Backspace, KeyCode::Char('h')] {
+            let mut app = App::new(Config::default(), SessionManager::for_tests());
+            app.set_composer_text("one 猫  ".into());
+            let delete = KeyEvent::new(code, KeyModifiers::CONTROL);
+            for expected in ["one ", "", ""] {
+                handle_key(&mut app, delete);
+                assert!(app.overlay.is_none());
+                assert_eq!(app.composer, expected);
+            }
+        }
     }
 
     #[test]

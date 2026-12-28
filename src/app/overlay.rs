@@ -89,17 +89,6 @@ impl App {
         };
     }
 
-    pub fn toggle_history(&mut self) {
-        if self
-            .overlay
-            .is_some_and(|o| matches!(o, Overlay::History { .. }))
-        {
-            self.overlay = None;
-        } else {
-            self.open_history();
-        }
-    }
-
     pub fn open_history(&mut self) {
         self.delete_armed = None;
         self.overlay = Some(Overlay::History {

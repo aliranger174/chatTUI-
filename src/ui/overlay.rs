@@ -1,5 +1,5 @@
 //! Full-screen overlays: the keyboard-shortcuts popup (`?` / `/help`) and the
-//! conversation-history picker (`ctrl+h` / `/history`). Both are dim rounded
+//! conversation-history picker (`/history`). Both are dim rounded
 //! cards centered over the interface — as is the tool-approval prompt.
 
 use crate::app::{App, Overlay};
@@ -27,7 +27,7 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
     let rows = [
         ("enter", "send message"),
         ("esc", "close popup · interrupt stream"),
-        ("ctrl+h", "conversation history"),
+        ("ctrl+backspace", "delete previous word"),
         ("ctrl+g", "copy code blocks"),
         ("left drag", "copy transcript on release"),
         ("ctrl+r", "show / hide model reasoning"),
@@ -48,7 +48,7 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
     if compact {
         for line in [
             "enter send · alt+enter newline · esc close or interrupt · ctrl+c ×2 quit",
-            "ctrl+h history · ctrl+g copy code · ctrl+r reasoning · left drag copy",
+            "ctrl+backspace delete word · ctrl+g copy code · ctrl+r reasoning · left drag copy",
             "pgup / pgdn / wheel scroll · ↑ ↓ prompt history · ctrl+← → move by word",
         ] {
             lines.push(Line::styled(line, theme::dim()));

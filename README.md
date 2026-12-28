@@ -351,7 +351,7 @@ The composer is always focused — just start typing and press `Enter` to send.
 | `Enter` | Send the message (inside a popup: open / apply the highlighted entry) |
 | `Shift+Enter` / `Alt+Enter` | Newline in the composer |
 | `Esc` | Cancel a drag, close a popup, interrupt a running stream, or clear the composer, in that order |
-| `Ctrl+H` | Conversation history |
+| `Ctrl+Backspace` | Delete previous word |
 | `Ctrl+T` | Inspect tool activity — write/edit diffs, shell commands, web requests and results |
 | `Ctrl+G` | Browse and copy code blocks |
 | `Ctrl+R` | Show / hide model reasoning |
