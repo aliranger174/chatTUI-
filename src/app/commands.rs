@@ -210,7 +210,9 @@ impl App {
         self.cells.push(Cell::User(text.clone()));
         let saved = self.sessions.add_message("user", text);
         self.report_save(saved);
+        self.begin_work();
         if let Err(error) = self.start_stream() {
+            self.work_run = None;
             self.push_error(error.to_string());
         }
     }
@@ -345,7 +347,12 @@ impl App {
                     }
                 }
             }
-            "/quit" => self.should_quit = true,
+            "/quit" => {
+                if self.streaming && !self.is_stopping_tool() {
+                    self.interrupt();
+                }
+                self.should_quit = true;
+            }
             // `submit` only dispatches names from `SLASH_COMMANDS`.
             _ => {}
         }

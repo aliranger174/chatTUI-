@@ -362,6 +362,7 @@ impl App {
         }
 
         if self.streaming && !pending.is_empty() {
+            self.note_work_tools();
             let (reasoning, reasoning_secs, response_text) = self.take_output();
             let tool_records: Vec<ToolCallRecord> = pending
                 .iter()
@@ -394,8 +395,8 @@ impl App {
                     let saved = self.sessions.add_tool_result(call.id.clone(), note, true);
                     self.report_save(saved);
                 }
-                self.push_error("tools not run because the conversation could not be saved".into());
                 self.finish_run();
+                self.push_error("tools not run because the conversation could not be saved".into());
                 return;
             }
 
@@ -463,11 +464,7 @@ impl App {
     fn fail_stream(&mut self, error: String) {
         self.receive_context_updates();
         self.context_preparing = false;
-        self.retry_state = None;
-        self.finish_partial();
-        self.streaming = false;
-        self.stream_started = None;
-        self.reset_agent_health();
+        self.finish_run();
         self.push_error(error);
     }
 
@@ -590,8 +587,8 @@ impl App {
                     let saved = self.sessions.add_tool_result(call.id.clone(), note, true);
                     self.report_save(saved);
                 }
-                self.push_notice("agent stopped before running the remaining tool calls".into());
                 self.finish_run();
+                self.push_notice("agent stopped before running the remaining tool calls".into());
                 return;
             }
             if round.next == round.calls.len() {
@@ -688,23 +685,12 @@ impl App {
         };
 
         if let Some(reason) = stop_reason {
-            self.push_notice(reason);
             self.finish_run();
+            self.push_notice(reason);
         } else if let Err(e) = self.start_stream() {
+            self.finish_run();
             self.push_error(e.to_string());
-            self.streaming = false;
-            self.stream_started = None;
-            self.reset_agent_health();
         }
-    }
-
-    /// The agent run is over (no more tool calls, or a guard stopped it):
-    /// commit any partial answer and reset the per-run state.
-    fn finish_run(&mut self) {
-        self.streaming = false;
-        self.stream_started = None;
-        self.finish_partial();
-        self.reset_agent_health();
     }
 }
 
@@ -790,6 +776,224 @@ mod tests {
         app.tokens = Some(rx);
         app.set_stream_result(Ok(CompletedTurn { calls, usage: None }))
             .await;
+    }
+
+    /// A tool-using run as the stream leaves it: a prompt, commentary, one
+    /// tool call with its result, and a final answer still streaming.
+    fn tool_run_in_flight(app: &mut App, answer: &str) {
+        app.cells.push(Cell::User("question".into()));
+        app.begin_work();
+        app.cells.push(Cell::Assistant("checking the file".into()));
+        app.cells.push(Cell::ToolCall {
+            name: "list_files".into(),
+            args: "{}".into(),
+            id: "c1".into(),
+        });
+        app.cells.push(Cell::ToolResult {
+            id: "c1".into(),
+            content: "a.txt".into(),
+            is_error: false,
+        });
+        app.note_work_tools();
+        app.streaming = true;
+        app.response = answer.into();
+    }
+
+    /// Let the in-flight stream end cleanly, as the network task would.
+    async fn end_stream(app: &mut App) {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        app.tokens = Some(rx);
+        app.set_stream_result(Ok(CompletedTurn::default())).await;
+        app.receive_token().await;
+    }
+
+    /// `(index, children)` of every work row in the transcript.
+    fn work_markers(app: &App) -> Vec<(usize, usize)> {
+        app.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cell)| match cell {
+                Cell::Work { children, .. } => Some((index, *children)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_tool_run_folds_its_steps_under_one_row_once_the_answer_completes() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "all done");
+        end_stream(&mut app).await;
+        assert!(
+            matches!(
+                app.cells.as_slice(),
+                [
+                    Cell::User(_),
+                    Cell::Work { children: 3, expanded: false, .. },
+                    Cell::Assistant(_),
+                    Cell::ToolCall { .. },
+                    Cell::ToolResult { .. },
+                    Cell::Assistant(answer),
+                ] if answer == "all done"
+            ),
+            "{:?}",
+            app.cells
+        );
+        let messages = &app.sessions.current().messages;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].work.is_some());
+        assert!(!app.streaming && app.work_run.is_none());
+    }
+
+    #[tokio::test]
+    async fn work_save_feedback_never_hides_the_report() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "report");
+        app.save_failure = Some("earlier error".into());
+        end_stream(&mut app).await;
+        assert_eq!(work_markers(&app), vec![(1, 3)]);
+        assert!(matches!(&app.cells[5], Cell::Assistant(text) if text == "report"));
+        assert!(matches!(app.cells.last(), Some(Cell::Notice(_))));
+    }
+
+    #[tokio::test]
+    async fn work_without_a_final_report_folds_the_last_reasoning_too() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "  ");
+        app.reasoning = "still thinking".into();
+        end_stream(&mut app).await;
+        assert_eq!(work_markers(&app), vec![(1, 4)]);
+        assert!(app.sessions.current().messages.last().unwrap().work.is_some());
+    }
+
+    #[tokio::test]
+    async fn work_time_runs_from_the_accepted_submit_not_from_the_final_stream() {
+        let mut app = test_app();
+        app.cells.push(Cell::User("question".into()));
+        app.begin_work();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        app.note_work_tools();
+        app.streaming = true;
+        app.response = "answer".into();
+        end_stream(&mut app).await;
+        let Some(Cell::Work { record, .. }) = app.cells.get(1) else {
+            panic!("no work row in {:?}", app.cells);
+        };
+        assert!(record.elapsed_ms >= 30, "{record:?}");
+    }
+
+    #[tokio::test]
+    async fn plain_chat_keeps_its_cells_and_saves_no_work_row() {
+        let mut app = test_app();
+        app.cells.push(Cell::User("hi".into()));
+        app.begin_work();
+        app.streaming = true;
+        app.response = "hello".into();
+        end_stream(&mut app).await;
+        assert_eq!(
+            app.cells,
+            vec![Cell::User("hi".into()), Cell::Assistant("hello".into())]
+        );
+        assert!(app.sessions.current().messages.iter().all(|m| m.work.is_none()));
+    }
+
+    #[test]
+    fn escape_folds_tool_steps_once_and_keeps_the_partial_answer_visible() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "partial");
+        app.escape();
+        app.interrupt();
+        assert_eq!(work_markers(&app), vec![(1, 3)]);
+        assert!(app.work_run.is_none());
+        assert!(app.sessions.current().messages.last().unwrap().work.is_some());
+        assert!(matches!(app.cells.last(), Some(Cell::Assistant(text)) if text == "partial"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_run_folds_its_steps_and_shows_the_error() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "");
+        app.set_stream_result(Err(anyhow::anyhow!("provider exploded")))
+            .await;
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        app.tokens = Some(rx);
+        app.receive_token().await;
+        assert_eq!(work_markers(&app), vec![(1, 3)]);
+        assert!(app.work_run.is_none());
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Error(text)) if text.contains("provider exploded"))
+        );
+    }
+
+    #[test]
+    fn quitting_during_a_tool_run_folds_the_work_and_saves_the_partial_reply() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "partial");
+        app.composer = "/quit".into();
+        app.submit();
+        assert!(app.should_quit && !app.streaming);
+        assert_eq!(work_markers(&app), vec![(1, 3)]);
+        assert_eq!(app.sessions.current().messages.last().unwrap().content, "partial");
+    }
+
+    #[tokio::test]
+    async fn each_tool_run_folds_only_its_own_steps_and_rows_expand_independently() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "first");
+        end_stream(&mut app).await;
+        app.cells.push(Cell::User("again".into()));
+        app.begin_work();
+        app.streaming = true;
+        app.response = "plain".into();
+        end_stream(&mut app).await;
+        tool_run_in_flight(&mut app, "third");
+        end_stream(&mut app).await;
+        assert_eq!(work_markers(&app), vec![(1, 3), (9, 3)]);
+        app.toggle_work(9);
+        assert!(matches!(app.cells[1], Cell::Work { expanded: false, .. }));
+        assert!(matches!(app.cells[9], Cell::Work { expanded: true, .. }));
+        let saved = app
+            .sessions
+            .current()
+            .messages
+            .iter()
+            .filter(|m| m.work.is_some())
+            .count();
+        assert_eq!(saved, 2);
+    }
+
+    #[tokio::test]
+    async fn final_reasoning_joins_the_folded_steps_and_commentary_code_stays_copyable() {
+        let mut app = test_app();
+        tool_run_in_flight(&mut app, "answer");
+        app.cells[2] = Cell::Assistant("```rust\nlet x = 1;\n```".into());
+        app.reasoning = "final thoughts".into();
+        end_stream(&mut app).await;
+        assert_eq!(work_markers(&app), vec![(1, 4)]);
+        assert!(matches!(app.cells[5], Cell::Reasoning(ref text, _) if text == "final thoughts"));
+        assert!(matches!(app.cells.last(), Some(Cell::Assistant(text)) if text == "answer"));
+        let blocks = app.code_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].code, "let x = 1;");
+    }
+
+    #[tokio::test]
+    async fn work_browsing_cannot_start_while_an_approval_waits() {
+        let mut app = parked_on_write("work-browse-approval").await;
+        app.cells.push(Cell::Work {
+            record: crate::session::manager::WorkRecord {
+                elapsed_ms: 1_000,
+                finished_at: 0,
+            },
+            expanded: false,
+            children: 0,
+        });
+        app.toggle_work_nav();
+        assert!(app.awaiting_approval());
+        assert_eq!(app.work_nav, None);
+        assert!(!app.work_nav_active());
     }
 
     #[tokio::test]
@@ -1365,6 +1569,7 @@ mod tests {
         let mut app = agent_app("web-interrupt");
         app.composer = "/web".into();
         app.submit();
+        app.begin_work();
         feed(
             &mut app,
             vec![ToolCall::new(
@@ -1378,8 +1583,11 @@ mod tests {
         // Stand in for an approved, stalled HTTPS request; no real DNS or API key.
         app.tool_round.as_mut().unwrap().in_flight = Some(tokio::spawn(std::future::pending()));
         app.interrupt();
+        assert!(work_markers(&app).is_empty());
         settle(&mut app).await;
         assert!(!app.streaming);
+        assert_eq!(work_markers(&app).len(), 1);
+        assert!(matches!(app.cells.last(), Some(Cell::Notice(text)) if text.contains("stopped")));
         assert_eq!(saved_tool_result_ids(&app), vec!["w1"]);
         assert!(app
             .sessions
@@ -1445,6 +1653,9 @@ mod tests {
     #[tokio::test]
     async fn tool_rounds_execute_and_stop_predictably_when_restart_fails() {
         let mut app = agent_app("restart-fail");
+        app.sessions.add_message("user", "list files").unwrap();
+        app.rebuild_cells();
+        app.begin_work();
         feed(&mut app, vec![ToolCall::new("c1", "list_files", "{}")]).await;
         settle(&mut app).await;
 
@@ -1460,6 +1671,12 @@ mod tests {
         // the agent stopped with a reported error instead of looping.
         assert!(!app.streaming);
         assert!(matches!(app.cells.last(), Some(Cell::Error(_))));
+        assert_eq!(work_markers(&app), vec![(1, 2)]);
+        assert_eq!(app.sessions.current().messages.len(), 3);
+        app.rebuild_cells();
+        assert_eq!(work_markers(&app), vec![(1, 2)]);
+        assert!(matches!(app.cells[1], Cell::Work { expanded: false, .. }));
+        assert!(matches!(app.cells.last(), Some(Cell::ToolResult { .. })));
     }
 
     #[tokio::test]
@@ -1746,6 +1963,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_save_mid_round_is_not_reported_as_a_user_interrupt() {
         let mut app = agent_app("save-fails");
+        app.begin_work();
         feed(
             &mut app,
             vec![
@@ -1759,6 +1977,8 @@ mod tests {
         app.sessions.break_saves_for_tests();
         settle(&mut app).await;
         assert!(!app.streaming);
+        assert_eq!(work_markers(&app).len(), 1);
+        assert!(screen(&app).contains("HISTORY NOT SAVED"));
         assert!(app.cells.iter().any(|c| matches!(
             c,
             Cell::ToolResult { content, .. } if content.contains("could not be saved")
@@ -1893,6 +2113,7 @@ mod tests {
     #[tokio::test]
     async fn consecutive_failing_rounds_stop_the_agent() {
         let mut app = guarded_agent_app("failing");
+        app.begin_work();
         // A different call each round keeps the stagnation guard quiet;
         // every round still fails (read-only permission).
         for round in 0..4 {
@@ -1909,10 +2130,11 @@ mod tests {
         }
 
         assert!(!app.streaming);
-        assert!(app.cells.iter().any(|c| matches!(
-            c,
-            Cell::Notice(text) if text.contains("consecutive rounds failed")
-        )));
+        assert_eq!(work_markers(&app), vec![(0, 8)]);
+        assert!(matches!(
+            app.cells.last(),
+            Some(Cell::Notice(text)) if text.contains("consecutive rounds failed")
+        ));
     }
 
     /// Ask First agent awaiting review of a new file.
@@ -2120,6 +2342,9 @@ mod tests {
     async fn esc_on_a_prompt_stops_the_run_and_answers_every_unfinished_call() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = agent_app("manual-esc");
+        app.sessions.add_message("user", "check files").unwrap();
+        app.rebuild_cells();
+        app.begin_work();
         let file = app.sandbox.config.workspace_root.join("a.txt");
         feed(
             &mut app,
@@ -2150,6 +2375,16 @@ mod tests {
         // Every call of the assistant message has a tool result, so the
         // saved conversation can be replayed to the API later.
         assert_eq!(saved_tool_result_ids(&app), vec!["c1", "c2", "c3"]);
+        assert_eq!(work_markers(&app), vec![(1, 6)]);
+        let shown = screen(&app);
+        assert!(shown.contains("Worked for") && !shown.contains("Write a.txt"), "{shown}");
+        app.toggle_work(1);
+        assert!(screen(&app).contains("Write a.txt"));
+        let saved = std::mem::replace(&mut app.sessions, SessionManager::for_tests());
+        *app.sessions.current_mut() = saved.reload_for_tests();
+        app.rebuild_cells();
+        assert_eq!(work_markers(&app), vec![(1, 6)]);
+        assert!(!screen(&app).contains("Write a.txt"));
         // And nothing resumes afterwards.
         settle(&mut app).await;
         assert!(!file.exists());

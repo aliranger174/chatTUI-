@@ -3,13 +3,33 @@
 //! until the user scrolls back.
 
 use crate::app::{App, Cell};
+use crate::session::manager::WorkRecord;
 use crate::ui::{markdown, selection::Row, status, theme, thinking};
 use ratatui::prelude::*;
 use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
 
 /// Visible transcript rows and whether the workspace still appears in the header.
 pub(super) fn visible(area: Rect, app: &App) -> (Vec<Row>, bool) {
     let width = area.width.max(20) as usize;
+    let (mut lines, workspace_row, workspace_end) = all_rows(app, width);
+
+    // Hand only the visible rows to the widget. Its own scroll offset is a
+    // u16 and wrapped around past 65,535 lines, jumping to the wrong place.
+    let height = area.height as usize;
+    let end = lines
+        .len()
+        .saturating_sub(app.scroll_from_bottom)
+        .max(height.min(lines.len()));
+    lines.truncate(end);
+    let start = end.saturating_sub(height);
+    let workspace_visible = start <= workspace_row && end >= workspace_end;
+    (lines.split_off(start), workspace_visible)
+}
+
+/// Every transcript row from the top of the header, and the rows where the
+/// workspace status starts and ends.
+fn all_rows(app: &App, width: usize) -> (Vec<Row>, usize, usize) {
     let mut lines: Vec<Row> = Vec::new();
     let inner = width.saturating_sub(4).min(56);
     let mut header = header_lines(app, inner);
@@ -29,12 +49,39 @@ pub(super) fn visible(area: Rect, app: &App) -> (Vec<Row>, bool) {
     // rendered compactly (a successful read needs no row at all).
     // The latest call seen with each id wins, as a result follows its call.
     let mut call_names: HashMap<&str, &str> = HashMap::new();
-    for cell in &app.cells {
+    let mut index = 0;
+    while index < app.cells.len() {
+        let cell = &app.cells[index];
+        if let Cell::Work {
+            record,
+            expanded,
+            children,
+        } = cell
+        {
+            // A collapsed row skips its steps entirely: they are never laid out.
+            let end = (index + 1 + *children).min(app.cells.len());
+            let mut row = work_row(*record, *expanded, app.work_nav == Some(index), width);
+            row.work = Some(index);
+            lines.push(row);
+            lines.push(Line::from("").into());
+            if *expanded {
+                for child in &app.cells[index + 1..end] {
+                    let rows = cell_lines(child, width.saturating_sub(2), app, &mut call_names);
+                    if !rows.is_empty() {
+                        lines.extend(rows.into_iter().map(Row::indented));
+                        lines.push(Line::from("").into());
+                    }
+                }
+            }
+            index = end;
+            continue;
+        }
         let before = lines.len();
         lines.extend(cell_lines(cell, width, app, &mut call_names));
         if lines.len() > before {
             lines.push(Line::from("").into());
         }
+        index += 1;
     }
     let (reasoning, answer) = app.live_output();
     if !reasoning.is_empty() {
@@ -53,18 +100,108 @@ pub(super) fn visible(area: Rect, app: &App) -> (Vec<Row>, bool) {
         lines.extend(markdown::render(answer, width));
         lines.push(Line::from("").into());
     }
+    (lines, workspace_row, workspace_end)
+}
 
-    // Hand only the visible rows to the widget. Its own scroll offset is a
-    // u16 and wrapped around past 65,535 lines, jumping to the wrong place.
+/// Toggle a work row from a click. Lines are added or removed only below it,
+/// so the scroll moves by that many lines and the row keeps its screen row.
+pub(crate) fn click_work(app: &mut App, area: Rect, index: usize) {
+    let width = area.width.max(20) as usize;
     let height = area.height as usize;
-    let end = lines
-        .len()
-        .saturating_sub(app.scroll_from_bottom as usize)
-        .max(height.min(lines.len()));
-    lines.truncate(end);
+    let before = all_rows(app, width).0.len();
+    let top = before.saturating_sub(height).saturating_sub(app.scroll_from_bottom);
+    app.toggle_work(index);
+    let after = all_rows(app, width).0.len();
+    app.scroll_from_bottom = after.saturating_sub(height + top);
+}
+
+/// Scroll so the chosen work row is on screen. A row that is already
+/// visible leaves the view where it is.
+pub(crate) fn reveal_work(app: &mut App, area: Rect) {
+    let Some(index) = app.work_nav else {
+        return;
+    };
+    let width = area.width.max(20) as usize;
+    let (rows, _, _) = all_rows(app, width);
+    let Some(row) = rows.iter().position(|row| row.work == Some(index)) else {
+        return;
+    };
+    let total = rows.len();
+    let height = area.height as usize;
+    let end = total
+        .saturating_sub(app.scroll_from_bottom)
+        .max(height.min(total));
     let start = end.saturating_sub(height);
-    let workspace_visible = start <= workspace_row && end >= workspace_end;
-    (lines.split_off(start), workspace_visible)
+    if (start..end).contains(&row) {
+        return;
+    }
+    let target = row.saturating_sub(1).min(total.saturating_sub(height));
+    app.scroll_from_bottom = total.saturating_sub(target + height);
+}
+
+/// `Worked for 27m 11s ›` (`⌄` when expanded), with the local completion time
+/// right-aligned when both fit on the row.
+fn work_row(record: WorkRecord, expanded: bool, selected: bool, width: usize) -> Row {
+    let style = if selected {
+        Style::new().fg(theme::ACCENT).bold()
+    } else {
+        theme::dim()
+    };
+    let mark = if expanded { "⌄" } else { "›" };
+    let left = format!(
+        "Worked for {} {mark}",
+        theme::fmt_elapsed(record.elapsed_ms / 1000)
+    );
+    let stamp = local_stamp(record.finished_at);
+    let gap = width.saturating_sub(left.width() + stamp.width());
+    let text = if gap >= 2 && !stamp.is_empty() {
+        format!("{left}{}{stamp}", " ".repeat(gap))
+    } else {
+        left
+    };
+    Line::from(Span::styled(text, style)).into()
+}
+
+/// The local time of a unix timestamp, as `12/25 9:24 AM`.
+fn local_stamp(unix_secs: u64) -> String {
+    #[cfg(any(unix, windows))]
+    if let Some((month, day, hour, minute)) = local_parts(unix_secs) {
+        return format_stamp(month, day, hour, minute);
+    }
+    String::new()
+}
+
+fn format_stamp(month: u32, day: u32, hour: u32, minute: u32) -> String {
+    let meridiem = if hour < 12 { "AM" } else { "PM" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        other => other,
+    };
+    format!("{month}/{day} {hour12}:{minute:02} {meridiem}")
+}
+
+#[cfg(any(unix, windows))]
+fn local_parts(unix_secs: u64) -> Option<(u32, u32, u32, u32)> {
+    let time = libc::time_t::try_from(unix_secs).ok()?;
+    // SAFETY: both pointers are valid for the call. Only read tm on success.
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    unsafe {
+        #[cfg(unix)]
+        if libc::localtime_r(&time, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        #[cfg(windows)]
+        if libc::localtime_s(tm.as_mut_ptr(), &time) != 0 {
+            return None;
+        }
+        let tm = tm.assume_init();
+        Some((
+            tm.tm_mon as u32 + 1,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        ))
+    }
 }
 
 /// The `>_< chatTUI (vX)` card shown at the top of every session.
@@ -318,6 +455,8 @@ fn cell_lines<'a>(
             width,
             call_names.get(id.as_str()).copied(),
         ),
+        // Drawn by `all_rows`, with its steps.
+        Cell::Work { .. } => Vec::new(),
     }
 }
 
@@ -442,7 +581,7 @@ mod tests {
         let mut app = App::new(Config::default(), SessionManager::for_tests());
         app.sandbox.config.workspace_root = "/workspace/project".into();
         app.cells = (0..24).map(|n| Cell::Notice(format!("note {n}"))).collect();
-        for (height, offset) in [(14, 0), (14, 10), (8, u16::MAX)] {
+        for (height, offset) in [(14, 0), (14, 10), (8, usize::MAX)] {
             let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
             app.scroll_from_bottom = offset;
             terminal
@@ -463,6 +602,194 @@ mod tests {
         }
     }
 
+    /// Every row of a drawn frame, untrimmed so column positions stay visible.
+    fn rows_text(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut selection = crate::ui::selection::Selection::default();
+        terminal
+            .draw(|frame| crate::ui::render(frame, app, &mut selection))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_work_row_hides_its_steps_until_it_is_expanded() {
+        use crate::session::manager::WorkRecord;
+        let record = WorkRecord {
+            elapsed_ms: 1_631_000,
+            finished_at: 1_766_654_640,
+        };
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = vec![
+            Cell::User("ask".into()),
+            Cell::Work {
+                record,
+                expanded: false,
+                children: 2,
+            },
+            Cell::Notice("step note".into()),
+            Cell::ToolCall {
+                name: "list_files".into(),
+                args: "{}".into(),
+                id: "c1".into(),
+            },
+            Cell::Assistant("final answer".into()),
+        ];
+        let collapsed = rows_text(&app, 60, 30);
+        click_work(&mut app, Rect::new(0, 0, 60, 26), 1);
+        assert_eq!(app.scroll_from_bottom, 0, "short transcripts stay at the bottom");
+        click_work(&mut app, Rect::new(0, 0, 60, 26), 1);
+        assert!(
+            collapsed
+                .iter()
+                .any(|row| row.trim_end().starts_with("Worked for 27m 11s ›")),
+            "{collapsed:?}"
+        );
+        assert!(!collapsed.iter().any(|row| row.contains("step note")));
+        assert!(!collapsed.iter().any(|row| row.contains("List .")));
+        assert!(collapsed.iter().any(|row| row.contains("final answer")));
+
+        app.toggle_work(1);
+        let expanded = rows_text(&app, 60, 30);
+        assert!(
+            expanded
+                .iter()
+                .any(|row| row.trim_end().starts_with("Worked for 27m 11s ⌄")),
+            "{expanded:?}"
+        );
+        assert!(
+            expanded.iter().any(|row| row.trim_end() == "  • step note"),
+            "{expanded:?}"
+        );
+        assert!(expanded.iter().any(|row| row.contains("List .")));
+        assert!(expanded.iter().any(|row| row.contains("final answer")));
+    }
+
+    #[test]
+    fn live_work_keeps_the_existing_transcript_until_completion() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells.push(Cell::User("ask".into()));
+        app.begin_work();
+        app.note_work_tools();
+        app.cells.push(Cell::Notice("step note".into()));
+        let rows = rows_text(&app, 60, 30);
+        assert!(rows.iter().any(|row| row.contains("step note")));
+        assert!(!rows.iter().any(|row| row.contains("Working for") || row.contains("Worked for")));
+    }
+
+    #[test]
+    fn the_work_row_ends_with_the_local_completion_time_when_it_fits() {
+        use crate::session::manager::WorkRecord;
+        let finished_at = 1_766_654_640;
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = vec![Cell::Work {
+            record: WorkRecord {
+                elapsed_ms: 5_000,
+                finished_at,
+            },
+            expanded: false,
+            children: 0,
+        }];
+        let stamp = local_stamp(finished_at);
+        let rows = rows_text(&app, 40, 10);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("Worked for 5s"))
+            .expect("work row");
+        assert_eq!(row.chars().count(), 40, "{row:?}");
+        assert!(row.ends_with(&stamp), "{row:?} should end with {stamp:?}");
+
+        let narrow = rows_text(&app, 24, 10);
+        let row = narrow
+            .iter()
+            .find(|row| row.contains("Worked for 5s"))
+            .expect("narrow work row");
+        assert!(!row.contains(&stamp), "{row:?}");
+        assert!(row.trim_end().ends_with('›'), "{row:?}");
+    }
+
+    #[test]
+    fn stamps_read_month_day_and_a_twelve_hour_clock() {
+        assert_eq!(format_stamp(12, 25, 9, 24), "12/25 9:24 AM");
+        assert_eq!(format_stamp(1, 2, 0, 5), "1/2 12:05 AM");
+        assert_eq!(format_stamp(12, 31, 12, 0), "12/31 12:00 PM");
+        assert_eq!(format_stamp(12, 25, 21, 7), "12/25 9:07 PM");
+    }
+
+    #[test]
+    fn invalid_work_timestamp_is_omitted() {
+        assert!(local_stamp(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn clicking_a_work_row_keeps_it_on_the_same_screen_row() {
+        use crate::session::manager::WorkRecord;
+        let record = WorkRecord {
+            elapsed_ms: 90_000,
+            finished_at: 0,
+        };
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = (0..12).map(|n| Cell::Notice(format!("note {n}"))).collect();
+        app.cells.push(Cell::Work {
+            record,
+            expanded: false,
+            children: 2,
+        });
+        app.cells.push(Cell::Notice("step one".into()));
+        app.cells.push(Cell::Notice("step two".into()));
+        app.cells.push(Cell::Assistant("tail".into()));
+        let before = rows_text(&app, 40, 30);
+        app.work_nav = Some(12);
+        let browsing = rows_text(&app, 40, 30);
+        assert!(browsing.last().unwrap().contains("Esc"));
+        app.work_nav = None;
+        let y = before
+            .iter()
+            .position(|row| row.contains("Worked for 1m 30s"))
+            .expect("work row");
+
+        click_work(&mut app, Rect::new(0, 0, 40, 30), 12);
+        assert!(matches!(app.cells[12], Cell::Work { expanded: true, .. }));
+        let after = rows_text(&app, 40, 30);
+        assert_eq!(
+            after.iter().position(|row| row.contains("Worked for 1m 30s")),
+            Some(y)
+        );
+        assert!(after.iter().any(|row| row.contains("step one")));
+    }
+
+    #[test]
+    fn keyboard_browsing_scrolls_a_selected_work_row_into_view() {
+        use crate::session::manager::WorkRecord;
+        let record = WorkRecord {
+            elapsed_ms: 90_000,
+            finished_at: 0,
+        };
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = vec![Cell::Work {
+            record,
+            expanded: false,
+            children: 0,
+        }];
+        app.cells
+            .extend((0..80).map(|n| Cell::Notice(format!("note {n}"))));
+        app.work_nav = Some(0);
+        assert!(!rows_text(&app, 40, 20)
+            .iter()
+            .any(|row| row.contains("Worked for")));
+        reveal_work(&mut app, Rect::new(0, 0, 40, 16));
+        assert!(rows_text(&app, 40, 20)[1].contains("Worked for"));
+        assert!(rows_text(&app, 40, 20)
+            .iter()
+            .any(|row| row.contains("Worked for 1m 30s")));
+    }
+
     #[test]
     fn maximum_read_offset_does_not_overflow_the_display_range() {
         let args = serde_json::json!({"path":"x", "offset":u64::MAX, "limit":2});
@@ -478,6 +805,15 @@ mod tests {
         let mut app = App::new(Config::default(), SessionManager::for_tests());
         // Each notice takes two rows: ~140,000 rows in total.
         app.cells = (0..70_000).map(|n| Cell::Notice(format!("note {n}"))).collect();
+        app.cells.insert(0, Cell::Work {
+            record: WorkRecord { elapsed_ms: 3000, finished_at: 0 },
+            expanded: false,
+            children: 0,
+        });
+        app.work_nav = Some(0);
+        reveal_work(&mut app, Rect::new(0, 0, 80, 20));
+        assert!(app.scroll_from_bottom > 65_535);
+        app.scroll_from_bottom = 0;
         assert!(screen(&app).contains("note 69999"));
         app.scroll_from_bottom = 20;
         let scrolled = screen(&app);
@@ -489,7 +825,7 @@ mod tests {
     fn scrolling_past_the_top_shows_the_top_not_an_empty_screen() {
         let mut app = App::new(Config::default(), SessionManager::for_tests());
         app.cells = (0..20).map(|n| Cell::Notice(format!("note {n}"))).collect();
-        app.scroll_from_bottom = u16::MAX;
+        app.scroll_from_bottom = usize::MAX;
         assert!(screen(&app).contains("chatTUI"));
     }
 }

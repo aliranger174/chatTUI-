@@ -11,6 +11,8 @@ pub(super) struct Row {
     pub line: Line<'static>,
     content: Option<Range<usize>>,
     continued: bool,
+    /// Cell index of the work row this line belongs to, for clicks.
+    pub work: Option<usize>,
 }
 
 impl From<Line<'static>> for Row {
@@ -19,6 +21,7 @@ impl From<Line<'static>> for Row {
             content: Some(0..line.spans.len()),
             line,
             continued: false,
+            work: None,
         }
     }
 }
@@ -29,6 +32,7 @@ impl Row {
             line,
             content: None,
             continued: false,
+            work: None,
         }
     }
 
@@ -37,7 +41,15 @@ impl Row {
             content: Some(left..line.spans.len() - right),
             line,
             continued,
+            work: None,
         }
+    }
+
+    /// Shift the row right by two columns. The indent is not copied.
+    pub fn indented(mut self) -> Self {
+        self.line.spans.insert(0, Span::raw("  "));
+        self.content = self.content.map(|range| range.start + 1..range.end + 1);
+        self
     }
 
     /// Render and extract from the same graphemes, clipped to visible cells.
@@ -91,13 +103,29 @@ pub struct Selection {
     area: Rect,
     rows: Vec<Row>,
     drag: Option<(Point, Point)>,
+    moved: bool,
 }
 
 impl Selection {
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    /// The work row under a plain click: pressed and released on one cell.
+    pub fn clicked_work(&self, x: u16, y: u16) -> Option<usize> {
+        let (start, end) = self.drag?;
+        if self.moved || start != end || start != (y, x) {
+            return None;
+        }
+        let row = usize::from(y.checked_sub(self.area.top())?);
+        self.rows.get(row)?.work
+    }
+
     pub fn start(&mut self, x: u16, y: u16) -> bool {
         if !self.area.contains((x, y).into()) {
             return self.cancel();
         }
+        self.moved = false;
         self.drag = Some(((y, x), (y, x)));
         true
     }
@@ -110,6 +138,7 @@ impl Selection {
         if *end == next {
             return false;
         }
+        self.moved = true;
         *end = next;
         true
     }
@@ -323,6 +352,37 @@ mod tests {
             .draw(|f| crate::ui::render(f, &app, &mut s))
             .unwrap();
         assert_eq!(s.finish(12, y), None);
+    }
+
+    #[test]
+    fn a_plain_click_reports_its_work_row_and_a_drag_does_not() {
+        use crate::session::manager::WorkRecord;
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = vec![
+            Cell::User("ask".into()),
+            Cell::Work {
+                record: WorkRecord {
+                    elapsed_ms: 61_000,
+                    finished_at: 0,
+                },
+                expanded: false,
+                children: 0,
+            },
+            Cell::Assistant("answer".into()),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(40, 30)).unwrap();
+        let mut s = Selection::default();
+        terminal
+            .draw(|f| crate::ui::render(f, &app, &mut s))
+            .unwrap();
+        let y = find_row(&terminal, "Worked for 1m 01s");
+        s.start(0, y);
+        assert_eq!(s.clicked_work(0, y), Some(1));
+        assert_eq!(s.clicked_work(0, y + 1), None);
+        s.drag(5, y);
+        assert_eq!(s.clicked_work(5, y), None);
+        s.drag(0, y);
+        assert_eq!(s.clicked_work(0, y), None);
     }
 
     #[test]

@@ -28,6 +28,16 @@ pub struct ToolCallRecord {
 
 const REPLAY_VERSION: u8 = 1;
 
+/// How long a tool-using run took, saved on its last message so the
+/// transcript can show its `Worked for` row again after a reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecord {
+    /// From the accepted submit until the run ended.
+    pub elapsed_ms: u64,
+    /// Unix time in seconds when the run finished.
+    pub finished_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayScope {
     version: u8,
@@ -55,6 +65,9 @@ pub struct Message {
     /// How long the model reasoned, in seconds, when it was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_secs: Option<u64>,
+    /// Timing on the last assistant response or tool result of a tool-using run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkRecord>,
 }
 
 impl Message {
@@ -234,6 +247,7 @@ impl SessionManager {
             is_error: false,
             reasoning: None,
             reasoning_secs: None,
+            work: None,
         };
         let session = self.current_mut();
         if session.title == "New conversation" && message.role == "user" {
@@ -260,20 +274,22 @@ impl SessionManager {
             is_error,
             reasoning: None,
             reasoning_secs: None,
+            work: None,
         };
         self.current_mut().messages.push(message);
         self.save()
     }
 
-    /// An assistant answer, with the reasoning shown before it and how many
-    /// seconds that reasoning took.
+    /// An assistant answer, with the reasoning shown before it, how many
+    /// seconds that reasoning took, and the timing of the run it ends.
     pub fn add_assistant(
         &mut self,
         content: String,
         reasoning: Option<String>,
         reasoning_secs: Option<u64>,
+        work: Option<WorkRecord>,
     ) -> Result<()> {
-        self.push_assistant(content, reasoning, reasoning_secs, None, None)
+        self.push_assistant(content, reasoning, reasoning_secs, None, None, work)
     }
 
     pub fn add_assistant_with_tools(
@@ -293,7 +309,7 @@ impl SessionManager {
                 provider: provider.into(),
                 model: model.into(),
             });
-        self.push_assistant(content, reasoning, reasoning_secs, Some(tool_calls), scope)
+        self.push_assistant(content, reasoning, reasoning_secs, Some(tool_calls), scope, None)
     }
 
     fn push_assistant(
@@ -303,6 +319,7 @@ impl SessionManager {
         reasoning_secs: Option<u64>,
         tool_calls: Option<Vec<ToolCallRecord>>,
         replay_scope: Option<ReplayScope>,
+        work: Option<WorkRecord>,
     ) -> Result<()> {
         self.current_mut().messages.push(Message {
             role: "assistant".into(),
@@ -313,6 +330,7 @@ impl SessionManager {
             is_error: false,
             reasoning,
             reasoning_secs,
+            work,
         });
         self.save()
     }
@@ -383,6 +401,31 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_record_saves_with_its_final_answer_and_old_messages_load_without_it() {
+        let mut manager = SessionManager::for_tests();
+        manager.add_message("user", "question").unwrap();
+        let record = WorkRecord {
+            elapsed_ms: 1_631_000,
+            finished_at: 1_766_654_640,
+        };
+        manager
+            .add_assistant("done".into(), None, None, Some(record))
+            .unwrap();
+        manager
+            .add_assistant("plain".into(), None, None, None)
+            .unwrap();
+        let saved = serde_json::to_string(&manager.store).unwrap();
+        assert_eq!(saved.matches("\"work\"").count(), 1, "{saved}");
+        let messages = manager.reload_for_tests().messages;
+        assert_eq!(messages[1].work, Some(record));
+        assert!(messages[2].work.is_none());
+
+        let legacy: Message =
+            serde_json::from_str(r#"{"role":"assistant","content":"old"}"#).unwrap();
+        assert!(legacy.work.is_none());
+    }
 
     #[test]
     fn saved_signatures_are_scoped_to_the_original_provider_and_model() {
@@ -568,7 +611,9 @@ mod tests {
     #[test]
     fn reasoning_is_saved_and_reloads() {
         let mut manager = SessionManager::for_tests();
-        manager.add_assistant("answer".into(), Some("plan".into()), Some(12)).unwrap();
+        manager
+            .add_assistant("answer".into(), Some("plan".into()), Some(12), None)
+            .unwrap();
         let store: Store = serde_json::from_slice(&std::fs::read(&manager.path).unwrap()).unwrap();
         assert_eq!(store.sessions[0].messages[0].reasoning.as_deref(), Some("plan"));
         assert_eq!(store.sessions[0].messages[0].reasoning_secs, Some(12));

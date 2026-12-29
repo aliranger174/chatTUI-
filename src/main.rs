@@ -105,6 +105,9 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Ap
         app.receive_token().await;
         app.receive_models();
         dirty |= app.receive_clipboard().await;
+        if std::mem::take(&mut app.work_reveal) {
+            ui::transcript::reveal_work(app, selection.area());
+        }
         let animating = app.is_animating();
         if dirty || animating || was_animating {
             let frame = terminal.draw(|frame| ui::render(frame, app, &mut selection))?;
@@ -178,8 +181,11 @@ fn handle_mouse(app: &mut App, selection: &mut Selection, mouse: MouseEvent) -> 
         MouseEventKind::Down(MouseButton::Left) => selection.start(x, y),
         MouseEventKind::Drag(MouseButton::Left) => selection.drag(x, y),
         MouseEventKind::Up(MouseButton::Left) => {
+            let work = selection.clicked_work(x, y);
             if let Some(text) = selection.finish(x, y) {
                 app.copy_selection(text);
+            } else if let Some(index) = work {
+                ui::transcript::click_work(app, selection.area(), index);
             }
             true
         }
@@ -245,6 +251,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.toggle_thinking();
+            return true;
+        }
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_work_nav();
             return true;
         }
         _ => {}
@@ -356,6 +366,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 KeyCode::Char('n') => app.answer_approval(false),
                 _ => {}
             }
+        }
+        return true;
+    }
+
+    // Browsing finished work owns the arrows and Enter. The draft is left as
+    // it is, and typing does nothing until esc returns to the composer.
+    if app.work_nav_active() {
+        match key.code {
+            KeyCode::Up => app.move_work_selection(-1),
+            KeyCode::Down => app.move_work_selection(1),
+            KeyCode::Enter => app.toggle_selected_work(),
+            _ => {}
         }
         return true;
     }
@@ -508,6 +530,7 @@ fn setup_terminal() -> Result<TerminalGuard> {
 mod tests {
     use super::*;
     use crate::api::types::ReasoningEffort;
+    use crate::app::Cell;
 
     fn key(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
         KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)
@@ -652,6 +675,145 @@ mod tests {
         assert!(app.overlay.is_none());
     }
 
+    fn work_cells() -> Vec<Cell> {
+        use crate::session::manager::WorkRecord;
+        let record = WorkRecord {
+            elapsed_ms: 61_000,
+            finished_at: 0,
+        };
+        vec![
+            Cell::User("a".into()),
+            Cell::Work {
+                record,
+                expanded: false,
+                children: 0,
+            },
+            Cell::Assistant("x".into()),
+            Cell::Work {
+                record,
+                expanded: false,
+                children: 0,
+            },
+            Cell::Assistant("y".into()),
+        ]
+    }
+
+    /// Row of the first frame line containing `text`.
+    fn screen_row(terminal: &Terminal<ratatui::backend::TestBackend>, text: &str, width: usize) -> u16 {
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(width)
+            .position(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .contains(text)
+            })
+            .unwrap_or_else(|| panic!("missing {text:?}")) as u16
+    }
+
+    #[test]
+    fn ctrl_o_browses_finished_work_and_esc_returns_without_touching_the_draft() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = work_cells();
+        app.composer = "draft".into();
+        app.streaming = true;
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.work_nav, Some(3));
+        app.paste("unwanted");
+        handle_key(&mut app, key(KeyCode::Up, KeyEventKind::Press));
+        assert_eq!(app.work_nav, Some(1));
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(matches!(app.cells[1], Cell::Work { expanded: true, .. }));
+        handle_key(&mut app, key(KeyCode::Char('z'), KeyEventKind::Press));
+        assert_eq!(app.composer, "draft");
+        assert_eq!(app.work_nav, Some(1));
+        handle_key(&mut app, key(KeyCode::Esc, KeyEventKind::Press));
+        assert_eq!(app.work_nav, None);
+        assert!(app.streaming, "esc returns from browsing without interrupting");
+        assert_eq!(app.composer, "draft");
+    }
+
+    #[test]
+    fn ctrl_o_does_not_browse_under_an_open_overlay() {
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = work_cells();
+        app.overlay = Some(app::Overlay::Shortcuts);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.work_nav, None);
+        assert!(app.overlay.is_some());
+    }
+
+    #[test]
+    fn a_click_on_a_work_row_toggles_it_on_release_and_a_drag_never_does() {
+        use ratatui::backend::TestBackend;
+        let record = crate::session::manager::WorkRecord {
+            elapsed_ms: 61_000,
+            finished_at: 0,
+        };
+        let mut app = App::new(Config::default(), SessionManager::for_tests());
+        app.cells = vec![
+            Cell::User("ask".into()),
+            Cell::Work {
+                record,
+                expanded: false,
+                children: 1,
+            },
+            Cell::Notice("step note".into()),
+            Cell::Assistant("done".into()),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        let mut selection = Selection::default();
+        terminal
+            .draw(|frame| ui::render(frame, &app, &mut selection))
+            .unwrap();
+        let y = screen_row(&terminal, "Worked for 1m 01s", 60);
+
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse(&mut app, &mut selection, press));
+        assert!(handle_mouse(
+            &mut app,
+            &mut selection,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                ..press
+            }
+        ));
+        assert!(matches!(app.cells[1], Cell::Work { expanded: true, .. }));
+        terminal
+            .draw(|frame| ui::render(frame, &app, &mut selection))
+            .unwrap();
+        assert_eq!(screen_row(&terminal, "Worked for 1m 01s", 60), y);
+        assert!(terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "⌄"));
+
+        let before = app.scroll_from_bottom;
+        handle_mouse(&mut app, &mut selection, press);
+        assert!(handle_mouse(
+            &mut app,
+            &mut selection,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 6,
+                ..press
+            }
+        ));
+        assert!(matches!(app.cells[1], Cell::Work { expanded: true, .. }));
+        handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
+        assert!(app.scroll_from_bottom > before, "wheel still scrolls");
+    }
+
     fn wheel(kind: MouseEventKind) -> MouseEvent {
         MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE }
     }
@@ -662,15 +824,15 @@ mod tests {
         let mut selection = Selection::default();
         handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
         handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
-        assert_eq!(app.scroll_from_bottom, 2 * MOUSE_SCROLL_LINES as u16);
+        assert_eq!(app.scroll_from_bottom, 2 * MOUSE_SCROLL_LINES as usize);
         handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollDown));
-        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
+        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as usize);
         // The wheel never moves the prompt-recall history.
         assert!(app.composer.is_empty());
 
         app.overlay = Some(app::Overlay::Shortcuts);
         handle_mouse(&mut app, &mut selection, wheel(MouseEventKind::ScrollUp));
-        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as u16);
+        assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES as usize);
     }
 
     #[test]

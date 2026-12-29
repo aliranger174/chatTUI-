@@ -208,6 +208,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(shortcuts.contains("ctrl+backspace") && shortcuts.contains("ctrl+g"));
+        assert!(shortcuts.contains("ctrl+o"));
         assert!(!shortcuts.contains("ctrl+t"));
         app.open_history();
         terminal.draw(|frame| render(frame, &app, &mut Default::default())).unwrap();

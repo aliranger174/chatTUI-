@@ -158,6 +158,9 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.work_nav_active() {
+            return;
+        }
         self.clamp_cursor();
         if self.composer.len().saturating_add(text.len()) > MAX_COMPOSER_BYTES {
             self.push_error("paste exceeds the 1 MiB composer limit — paste a smaller excerpt".into());

@@ -23,6 +23,7 @@ requests go through the Rust `genai` library.
 - Retries on the same model for temporary failures before output starts
 - Markdown-friendly response output with shaded code boxes
 - Copy any code block from a response to the clipboard (`ctrl+g` or `/code`)
+- Tool-using runs collapse their steps into one `Worked for …` row above the final answer
 - Animated reasoning view for thinking models
   (see [Reasoning Models](#reasoning-models))
 - Configurable reasoning effort for supported models (`auto`, `off`, `low`,
@@ -355,6 +356,7 @@ The composer is always focused — just start typing and press `Enter` to send.
 | `Ctrl+T` | Inspect tool activity — write/edit diffs, shell commands, web requests and results |
 | `Ctrl+G` | Browse and copy code blocks |
 | `Ctrl+R` | Show / hide model reasoning |
+| `Ctrl+O` | Browse work rows: `Up` / `Down` choose, `Enter` expands or collapses, `Esc` returns to the composer |
 | `PgUp` / `PgDn` | Scroll the transcript (inside a popup: page through the list) |
 | `Up` / `Down` | Recall previous prompts (inside a popup or the slash palette: move the selection) |
 | `←` / `→` | Move the cursor one letter |
@@ -430,6 +432,14 @@ time while reasoning arrives. The transcript previews the latest lines,
 then collapses the finished block to a summary such as `Thought for 12 seconds`.
 
 Press `Ctrl+R` at any time to expand or collapse completed reasoning blocks.
+
+A run that uses tools shows its steps as they happen. When the run ends,
+even after `Esc`, an error, or an automatic stop, the commentary, reasoning, and tool steps
+collapse under one muted `Worked for 27m 11s ›` row, dated with the local
+completion time. Click the row (or press `Ctrl+O` and `Enter`) to expand it; each
+row expands independently. Scroll with the mouse wheel or Page Up and Page Down.
+Any partial reply and the reason for an error or automatic stop stay visible
+below the row. Plain chats stay open.
 
 Press `Esc` during thinking to stop generation and finish the reasoning block.
 It collapses by default; `Ctrl+R` can reveal the retained reasoning. Any answer

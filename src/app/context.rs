@@ -286,6 +286,7 @@ mod tests {
                 is_error: false,
                 reasoning: None,
                 reasoning_secs: None,
+                work: None,
             })
             .collect();
         app.rebuild_cells();

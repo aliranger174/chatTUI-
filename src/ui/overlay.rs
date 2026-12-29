@@ -31,6 +31,7 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
         ("ctrl+g", "copy code blocks"),
         ("left drag", "copy transcript on release"),
         ("ctrl+r", "show / hide model reasoning"),
+        ("ctrl+o", "browse work: up / down, enter expands"),
         ("pgup / pgdn / wheel", "scroll transcript"),
         ("up / down", "prompt history"),
         ("← / →", "move cursor · ctrl jumps words"),
@@ -48,7 +49,7 @@ fn shortcuts(frame: &mut Frame, area: Rect) {
     if compact {
         for line in [
             "enter send · alt+enter newline · esc close or interrupt · ctrl+c ×2 quit",
-            "ctrl+backspace delete word · ctrl+g copy code · ctrl+r reasoning · left drag copy",
+            "ctrl+backspace delete word · ctrl+g copy code · ctrl+r reasoning · ctrl+o work · left drag copy",
             "pgup / pgdn / wheel scroll · ↑ ↓ prompt history · ctrl+← → move by word",
         ] {
             lines.push(Line::styled(line, theme::dim()));

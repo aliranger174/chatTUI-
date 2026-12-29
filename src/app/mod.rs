@@ -30,7 +30,7 @@ use crate::config::Config;
 use crate::sandbox::os_isolation::{OsIsolation, ShellStatus};
 use crate::sandbox::permissions::{PermissionMode, ToolKind};
 use crate::sandbox::{Approval, Sandbox, SandboxConfig, ToolOutcome};
-use crate::session::manager::SessionManager;
+use crate::session::manager::{SessionManager, WorkRecord};
 use anyhow::Result;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
@@ -80,6 +80,13 @@ pub enum Cell {
         id: String,
         content: String,
         is_error: bool,
+    },
+    /// A finished tool-using run. Its `children` cells follow it and are
+    /// drawn only while `expanded`.
+    Work {
+        record: WorkRecord,
+        expanded: bool,
+        children: usize,
     },
 }
 
@@ -153,6 +160,15 @@ struct ToolRound {
     cancel: Arc<AtomicBool>,
 }
 
+/// A run from its accepted submit until it ends. Only a run that uses a
+/// tool gets a work row.
+struct WorkRun {
+    started: Instant,
+    /// Index of the run's first cell: the one after its prompt.
+    start: usize,
+    tools: bool,
+}
+
 struct ShellProbe {
     task: JoinHandle<ShellStatus>,
     cancel: Arc<AtomicBool>,
@@ -193,7 +209,7 @@ pub struct App {
     pub cursor: usize,
     pub prompt_history: Vec<String>,
     pub history_nav: Option<(usize, String)>,
-    pub scroll_from_bottom: u16,
+    pub scroll_from_bottom: usize,
     pub overlay: Option<Overlay>,
     pub slash_selected: usize,
     /// Keep finished reasoning blocks expanded in the transcript.
@@ -222,6 +238,12 @@ pub struct App {
     save_failure: Option<String>,
     clipboard_pending: Option<ClipboardPending>,
     copy_feedback: Option<(String, Instant)>,
+    /// The run in progress, timed from its accepted submit.
+    work_run: Option<WorkRun>,
+    /// Cell index of the work row selected with `ctrl+o`.
+    pub work_nav: Option<usize>,
+    /// Set when the selected work row may have scrolled out of view.
+    pub work_reveal: bool,
 }
 
 impl App {
@@ -320,6 +342,9 @@ impl App {
             save_failure: None,
             copy_feedback: None,
             clipboard_pending: None,
+            work_run: None,
+            work_nav: None,
+            work_reveal: false,
         };
         app.rebuild_cells();
         if let Some(error) = target_error {
@@ -341,7 +366,12 @@ impl App {
 
     pub(crate) fn rebuild_cells(&mut self) {
         self.context_view = None;
+        self.work_run = None;
+        self.work_reveal = false;
+        self.work_nav = None;
         self.cells = Vec::new();
+        // Where the run whose prompt came last starts its steps.
+        let mut run_start = None;
         for message in self.sessions.current().messages.iter() {
             match message.role.as_str() {
                 "assistant" => {
@@ -373,10 +403,19 @@ impl App {
                 }
                 "user" => {
                     self.cells.push(Cell::User(message.content.clone()));
+                    run_start = Some(self.cells.len());
                 }
                 _ => {
                     self.cells.push(Cell::User(message.content.clone()));
                 }
+            }
+            if let (Some(start), Some(record)) = (run_start, message.work) {
+                // The last tool result belongs inside the fold. Only a final
+                // assistant reply stays below it.
+                let reply = message.role == "assistant" && !message.content.is_empty();
+                let end = self.cells.len() - usize::from(reply);
+                fold_work(&mut self.cells, start, end, record);
+                run_start = None;
             }
         }
     }
@@ -386,6 +425,10 @@ impl App {
     /// `Esc`: close popups first, then interrupt a running stream, then clear the composer.
     pub fn escape(&mut self) {
         if self.overlay.take().is_some() {
+            return;
+        }
+        if self.work_nav.is_some() && !self.awaiting_approval() {
+            self.work_nav = None;
             return;
         }
         if self.streaming {
@@ -422,8 +465,6 @@ impl App {
                 return;
             }
         }
-        self.streaming = false;
-        self.stream_started = None;
         if let Some(round) = self.tool_round.take() {
             for call in round.calls.iter().skip(round.next) {
                 let note = "interrupted by the user before this tool could run".to_string();
@@ -432,18 +473,8 @@ impl App {
                 self.report_save(saved);
             }
         }
-        self.reset_agent_health();
-        self.retry_state = None;
-        self.finish_partial();
-    }
-
-    /// Reset the per-run agent health tracking (stagnation fingerprint,
-    /// failure streaks). Called whenever an agent run ends —
-    /// finished normally, stopped by a guard, or interrupted.
-    pub(crate) fn reset_agent_health(&mut self) {
-        self.agent_last_round_key = None;
-        self.agent_repeat_failures = 0;
-        self.agent_consecutive_failures = 0;
+        self.work_nav = None;
+        self.finish_run();
     }
 
     /// `ctrl+r`: expand / collapse completed reasoning blocks.
@@ -527,8 +558,7 @@ impl App {
     }
 
     pub fn scroll(&mut self, delta: i32) {
-        let next = self.scroll_from_bottom as i32 + delta;
-        self.scroll_from_bottom = next.clamp(0, u16::MAX as i32) as u16;
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add_signed(delta as isize);
     }
 
     // -- quit flow --------------------------------------------------------------
@@ -559,15 +589,125 @@ impl App {
 
     // -- transcript cells ---------------------------------------------------------
 
-    /// Commit an in-flight assistant response (used on completion and interrupt).
-    pub(crate) fn finish_partial(&mut self) {
+    /// End a run once, after all started tools have recorded their outcomes.
+    fn finish_run(&mut self) {
+        self.streaming = false;
+        self.stream_started = None;
+        self.retry_state = None;
+        self.agent_last_round_key = None;
+        self.agent_repeat_failures = 0;
+        self.agent_consecutive_failures = 0;
+
         let (reasoning, secs, answer) = self.take_output();
-        if reasoning.is_none() && answer.is_empty() {
+        self.push_assistant_cells(reasoning.as_deref(), secs, &answer);
+        let work = self.work_run.take().filter(|run| run.tools).map(|run| {
+            let record = WorkRecord {
+                elapsed_ms: run.started.elapsed().as_millis() as u64,
+                finished_at: unix_now(),
+            };
+            let end = self.cells.len() - usize::from(!answer.is_empty());
+            fold_work(&mut self.cells, run.start, end, record);
+            record
+        });
+        let saved = if reasoning.is_some() || !answer.is_empty() {
+            self.sessions.add_assistant(answer, reasoning, secs, work)
+        } else if let Some(record) = work {
+            // No reply arrived. Keep the timing without inventing an assistant turn.
+            let messages = &mut self.sessions.current_mut().messages;
+            let Some(last) = messages.last_mut().filter(|m| m.role == "tool") else {
+                return;
+            };
+            last.work = Some(record);
+            self.sessions.save()
+        } else {
+            return;
+        };
+        // The previous warning may now be inside the collapsed steps.
+        if work.is_some() && saved.is_err() {
+            self.save_failure = None;
+        }
+        self.report_save(saved);
+    }
+
+    /// Start timing a run at its accepted submit. Its cells begin after the prompt.
+    pub(crate) fn begin_work(&mut self) {
+        self.work_run = Some(WorkRun {
+            started: Instant::now(),
+            start: self.cells.len(),
+            tools: false,
+        });
+    }
+
+    /// The run in progress has requested a tool. Only such runs get a work row.
+    pub(crate) fn note_work_tools(&mut self) {
+        if let Some(run) = self.work_run.as_mut() {
+            run.tools = true;
+        }
+    }
+
+    /// Expand or collapse one finished work row. Each row is independent.
+    pub fn toggle_work(&mut self, index: usize) {
+        if let Some(Cell::Work { expanded, .. }) = self.cells.get_mut(index) {
+            *expanded = !*expanded;
+        }
+    }
+
+    fn work_rows(&self) -> Vec<usize> {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| matches!(cell, Cell::Work { .. }))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// `ctrl+o`: start choosing finished work rows, or leave the mode.
+    pub fn toggle_work_nav(&mut self) {
+        if self.work_nav.take().is_some() {
             return;
         }
-        self.push_assistant_cells(reasoning.as_deref(), secs, &answer);
-        let saved = self.sessions.add_assistant(answer, reasoning, secs);
-        self.report_save(saved);
+        if self.overlay.is_some() || self.awaiting_approval() {
+            return;
+        }
+        match self.work_rows().last() {
+            Some(&last) => {
+                self.work_nav = Some(last);
+                self.work_reveal = true;
+            }
+            None => self.push_notice("no finished work to browse yet".into()),
+        }
+    }
+
+    /// Browsing owns the arrows and Enter, but only while no overlay or
+    /// approval prompt is open. Those keep their own priority.
+    pub fn work_nav_active(&self) -> bool {
+        self.work_nav.is_some() && self.overlay.is_none() && !self.awaiting_approval()
+    }
+
+    /// Up (`-1`) and down (`1`) between finished work rows, stopping at the ends.
+    pub fn move_work_selection(&mut self, delta: i32) {
+        let Some(current) = self.work_nav else {
+            return;
+        };
+        let rows = self.work_rows();
+        if rows.is_empty() {
+            self.work_nav = None;
+            return;
+        }
+        let position = rows
+            .iter()
+            .position(|&index| index == current)
+            .unwrap_or(rows.len() - 1);
+        let next = (position as i64 + i64::from(delta)).clamp(0, rows.len() as i64 - 1);
+        self.work_nav = Some(rows[next as usize]);
+        self.work_reveal = true;
+    }
+
+    pub fn toggle_selected_work(&mut self) {
+        if let Some(index) = self.work_nav {
+            self.toggle_work(index);
+            self.work_reveal = true;
+        }
     }
 
     pub(crate) fn report_save(&mut self, result: Result<()>) -> bool {
@@ -635,6 +775,26 @@ impl Drop for App {
             pending.task.abort();
         }
     }
+}
+
+/// Put a work row in front of the `cells[start..end]` steps it summarizes.
+fn fold_work(cells: &mut Vec<Cell>, start: usize, end: usize, record: WorkRecord) {
+    if start <= end && end <= cells.len() {
+        cells.insert(
+            start,
+            Cell::Work {
+                record,
+                expanded: false,
+                children: end - start,
+            },
+        );
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
@@ -785,6 +945,109 @@ mod tests {
         app.receive_token().await;
         assert_eq!(app.cells.len(), 2);
         assert_eq!(app.cells[1], Cell::Assistant("next answer".into()));
+    }
+
+    #[test]
+    fn a_saved_work_run_rebuilds_its_steps_under_one_row_and_plain_runs_stay_plain() {
+        use crate::session::manager::{ToolCallRecord, WorkRecord};
+        let mut app = test_app();
+        let record = WorkRecord {
+            elapsed_ms: 65_000,
+            finished_at: 1_766_654_640,
+        };
+        app.sessions.add_message("user", "first").unwrap();
+        app.sessions
+            .add_assistant_with_tools(
+                String::new(),
+                None,
+                None,
+                vec![ToolCallRecord {
+                    id: "c1".into(),
+                    name: "list_files".into(),
+                    arguments: "{}".into(),
+                    signature: None,
+                }],
+                "openai",
+                "m",
+            )
+            .unwrap();
+        app.sessions.add_tool_result("c1", "a.txt", false).unwrap();
+        app.sessions
+            .add_assistant("answer".into(), None, None, Some(record))
+            .unwrap();
+        app.sessions.add_message("user", "second").unwrap();
+        app.sessions
+            .add_assistant("plain".into(), None, None, None)
+            .unwrap();
+        app.rebuild_cells();
+        assert!(
+            matches!(
+                app.cells.as_slice(),
+                [
+                    Cell::User(first),
+                    Cell::Work { record: saved, expanded: false, children: 2 },
+                    Cell::ToolCall { .. },
+                    Cell::ToolResult { .. },
+                    Cell::Assistant(answer),
+                    Cell::User(second),
+                    Cell::Assistant(plain),
+                ] if first == "first"
+                    && *saved == record
+                    && answer == "answer"
+                    && second == "second"
+                    && plain == "plain"
+            ),
+            "{:?}",
+            app.cells
+        );
+    }
+
+    #[test]
+    fn work_browsing_moves_between_rows_and_escape_leaves_the_draft_and_the_stream_alone() {
+        use crate::session::manager::WorkRecord;
+        let record = WorkRecord {
+            elapsed_ms: 1_000,
+            finished_at: 0,
+        };
+        let mut app = test_app();
+        app.cells = vec![
+            Cell::User("a".into()),
+            Cell::Work { record, expanded: false, children: 0 },
+            Cell::Assistant("x".into()),
+            Cell::Work { record, expanded: false, children: 0 },
+            Cell::Assistant("y".into()),
+        ];
+        app.composer = "draft".into();
+        app.streaming = true;
+        app.toggle_work_nav();
+        assert_eq!(app.work_nav, Some(3));
+        app.move_work_selection(-1);
+        assert_eq!(app.work_nav, Some(1));
+        app.move_work_selection(-1);
+        assert_eq!(app.work_nav, Some(1), "stops at the oldest row");
+        app.move_work_selection(1);
+        app.toggle_selected_work();
+        assert!(matches!(app.cells[3], Cell::Work { expanded: true, .. }));
+        assert!(matches!(app.cells[1], Cell::Work { expanded: false, .. }));
+        app.overlay = Some(Overlay::Shortcuts);
+        assert!(!app.work_nav_active());
+        app.escape();
+        assert!(app.overlay.is_none() && app.work_nav.is_some());
+        app.escape();
+        assert_eq!(app.work_nav, None);
+        assert!(app.streaming, "esc leaves browsing before it can interrupt");
+        assert_eq!(app.composer, "draft");
+    }
+
+    #[test]
+    fn ctrl_o_without_finished_work_only_says_so() {
+        let mut app = test_app();
+        app.toggle_work_nav();
+        assert_eq!(app.work_nav, None);
+        assert!(matches!(
+            app.cells.last(),
+            Some(Cell::Notice(text)) if text.contains("no finished work")
+        ));
     }
 
     #[test]

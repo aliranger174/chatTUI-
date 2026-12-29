@@ -167,6 +167,9 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, app: &App) -> Option<Positio
         );
     }
 
+    if app.work_nav_active() {
+        return None;
+    }
     let row_in_window = layout.cursor_row.saturating_sub(start) as u16;
     let col = layout.cursor_col.min(area.width.saturating_sub(1) as usize) as u16;
     Some(Position::new(area.x + col, area.y + row_in_window))
@@ -174,6 +177,10 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, app: &App) -> Option<Positio
 
 pub fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if app.work_nav_active() && !app.quit_primed() && app.copy_feedback().is_none() {
+        frame.render_widget(Paragraph::new("Esc back · ↑↓ choose · Enter toggle").fg(theme::ACCENT), area);
         return;
     }
     if let Some(message) = app.copy_feedback().filter(|_| !app.quit_primed()) {
